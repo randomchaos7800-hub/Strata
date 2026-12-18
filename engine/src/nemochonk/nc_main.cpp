@@ -320,13 +320,26 @@ int main(int argc, char** argv) {
         };
         if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else if (a == "--version") { std::printf("strata-nemochonk %s\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--list-devices") {
+            int cnt = 0;
+            if (cudaGetDeviceCount(&cnt) == cudaSuccess) {
+                for (int d = 0; d < cnt; ++d) {
+                    cudaDeviceProp prop{};
+                    if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) {
+                        std::printf("CUDA%d: %s (%llu MiB)\n", d, prop.name,
+                                    (unsigned long long)(prop.totalGlobalMem >> 20));
+                    }
+                }
+            }
+            return 0;
+        }
         else if (a == "--info") do_info = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
-        else if (a == "--model") opts.model_dir = nx();
+        else if (a == "--model" || a == "-m") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
@@ -338,8 +351,8 @@ int main(int argc, char** argv) {
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
         else if (a == "--peer-direct") opts.peer_direct_signal = std::atoi(nx().c_str());
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
-        else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
-        else if (a == "--chunk") opts.max_chunk = std::atoi(nx().c_str());
+        else if (a == "--ctx" || a == "-c") opts.max_ctx = std::atoi(nx().c_str());
+        else if (a == "--chunk" || a == "-ub") opts.max_chunk = std::atoi(nx().c_str());
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());

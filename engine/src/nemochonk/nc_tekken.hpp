@@ -362,6 +362,18 @@ struct TekkenTokenizer {
                     bpe_encode_piece(text.substr(start, i - start), out);
                     continue;
                 }
+                // Tekken regex: " ?[^\s\p{L}\p{N}]+[\r\n/]*" attaches a single leading ASCII space to punctuation
+                if (cls == 4 && text[i] == ' ' && ncls == 5) {
+                    i += clen;
+                    while (i < n) {
+                        size_t tlen = 0;
+                        if (next_utf8_class(text, i, tlen) != 5) break;
+                        i += tlen;
+                    }
+                    while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+                    bpe_encode_piece(text.substr(start, i - start), out);
+                    continue;
+                }
             }
             if (cls == 1) {
                 while (i < n) {
@@ -399,6 +411,43 @@ struct TekkenTokenizer {
                 while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
             }
             bpe_encode_piece(text.substr(start, i - start), out);
+        }
+        return out;
+    }
+
+    std::vector<int> encode_with_special(const std::string& text, bool parse_special) const {
+        if (!parse_special || special_to_id.empty()) return encode_plain(text);
+        std::vector<int> out;
+        size_t i = 0, plain_start = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            int best_id = -1;
+            size_t best_len = 0;
+            if (text[i] == '[' || text[i] == '<') {
+                for (const auto& kv : special_to_id) {
+                    const std::string& sp = kv.first;
+                    if (!sp.empty() && sp.size() > best_len && i + sp.size() <= n &&
+                        text.compare(i, sp.size(), sp) == 0) {
+                        best_len = sp.size();
+                        best_id = kv.second;
+                    }
+                }
+            }
+            if (best_id >= 0) {
+                if (i > plain_start) {
+                    auto pids = encode_plain(text.substr(plain_start, i - plain_start));
+                    out.insert(out.end(), pids.begin(), pids.end());
+                }
+                out.push_back(best_id);
+                i += best_len;
+                plain_start = i;
+            } else {
+                ++i;
+            }
+        }
+        if (plain_start < n) {
+            auto pids = encode_plain(text.substr(plain_start));
+            out.insert(out.end(), pids.begin(), pids.end());
         }
         return out;
     }

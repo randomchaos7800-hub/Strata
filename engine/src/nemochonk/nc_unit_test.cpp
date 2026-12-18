@@ -282,7 +282,7 @@ static bool test_fp8_block32_linear() {
 
     cublasHandle_t handle; cublasCreate(&handle);
     __nv_bfloat16 *da, *ddeq; uint8_t *dw, *ds; float *dc;
-    cudaMalloc(&da, M * K * 2); cudaMalloc(&ddeq, N * K * 2);
+    cudaMalloc(&da, M * K * 2); cudaMalloc(&ddeq, ((size_t)N * K + (size_t)M * (K + N)) * 4);
     cudaMalloc(&dw, N * K); cudaMalloc(&ds, N * (K / 32)); cudaMalloc(&dc, M * N * 4);
     cudaMemcpy(da, h_a.data(), M * K * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, h_fp8.data(), N * K, cudaMemcpyHostToDevice);
@@ -624,7 +624,7 @@ static bool test_kquant_cuda_and_cpu_parity() {
         cudaMalloc(&d_a, 16 * K * 2);
         cudaMalloc(&d_c_bf16, 16 * N * 2);
         cudaMalloc(&d_c_f32, 16 * N * 4);
-        cudaMalloc(&d_deq, (size_t)N * K * 2 + 16 * (K + N) * 2);
+        cudaMalloc(&d_deq, ((size_t)N * K + 16 * (K + N)) * 4);
         cudaMalloc(&d_act, 6 * nc_act_img_col_bytes(K));
 
         NcLinearWeight lw;

@@ -586,6 +586,267 @@ inline int run_openai_http_server(NcEngine& eng,
             continue;
         }
 
+        if (req.method == "POST" && req.path == "/tokenize") {
+            JVal jreq;
+            JParser parser{req.body, 0};
+            if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            std::string content = jreq.get("content") ? jreq.get("content")->as_str() : "";
+            bool parse_special = jreq.get("parse_special") ? jreq.get("parse_special")->as_bool(false) : false;
+            bool add_special = jreq.get("add_special") ? jreq.get("add_special")->as_bool(false) : false;
+            std::vector<int> ids;
+            if (add_special) ids.push_back(TekkenTokenizer::ID_BOS);
+            auto enc = tok.encode_with_special(content, parse_special);
+            ids.insert(ids.end(), enc.begin(), enc.end());
+            std::ostringstream oss;
+            oss << "{\"tokens\":[";
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (i) oss << ',';
+                oss << ids[i];
+            }
+            oss << "]}";
+            send_json_response(cli, 200, "OK", oss.str());
+            nc_close_sock(cli);
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/detokenize") {
+            JVal jreq;
+            JParser parser{req.body, 0};
+            if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            std::vector<int> ids;
+            if (const auto* jt = jreq.get("tokens"); jt && jt->type == JVal::Arr) {
+                ids.reserve(jt->arr.size());
+                bool bad_tok = false;
+                for (const auto& v : jt->arr) {
+                    if (v.type != JVal::Num || !std::isfinite(v.n) || std::floor(v.n) != v.n ||
+                        v.n < 0.0 || v.n >= (double)eng.config().vocab_size) {
+                        bad_tok = true;
+                        break;
+                    }
+                    ids.push_back((int)v.n);
+                }
+                if (bad_tok) {
+                    send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"tokens array must contain valid integer token IDs\"}}");
+                    nc_close_sock(cli);
+                    continue;
+                }
+            }
+            std::string out = tok.decode(ids, false);
+            send_json_response(cli, 200, "OK", "{\"content\":\"" + json_escape(out) + "\"}");
+            nc_close_sock(cli);
+            continue;
+        }
+
+        if (req.method == "POST" && (req.path == "/completion" || req.path == "/completions")) {
+            JVal jreq;
+            JParser parser{req.body, 0};
+            if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            std::vector<int> prompt_ids;
+            const JVal* jprompt = jreq.get("prompt");
+            if (!jprompt) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing prompt\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            if (jprompt->type == JVal::Str) {
+                prompt_ids.push_back(TekkenTokenizer::ID_BOS);
+                auto enc = tok.encode_plain(jprompt->s);
+                prompt_ids.insert(prompt_ids.end(), enc.begin(), enc.end());
+            } else if (jprompt->type == JVal::Arr) {
+                prompt_ids.reserve(jprompt->arr.size());
+                bool bad_tok = false;
+                for (const auto& v : jprompt->arr) {
+                    if (v.type != JVal::Num || !std::isfinite(v.n) || std::floor(v.n) != v.n ||
+                        v.n < 0.0 || v.n >= (double)eng.config().vocab_size) {
+                        bad_tok = true;
+                        break;
+                    }
+                    prompt_ids.push_back((int)v.n);
+                }
+                if (bad_tok) {
+                    send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"prompt array must contain valid integer token IDs\"}}");
+                    nc_close_sock(cli);
+                    continue;
+                }
+            } else {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"prompt must be string or int array\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            if (prompt_ids.empty() || (int)prompt_ids.size() >= opts.max_ctx) {
+                send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid prompt length vs max_ctx\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+
+            int n_predict = 128;
+            if (const auto* np = jreq.get("n_predict")) n_predict = np->as_int(n_predict);
+            else if (const auto* mt = jreq.get("max_tokens")) n_predict = mt->as_int(n_predict);
+            if (n_predict < 0) n_predict = 128;
+            int room = opts.max_ctx - (int)prompt_ids.size();
+            if (n_predict > room) n_predict = room;
+
+            float temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(0.0) : 0.0f;
+            float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
+            float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
+            int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
+            uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+            bool ignore_eos = jreq.get("ignore_eos") ? jreq.get("ignore_eos")->as_bool(false) : false;
+            bool cache_prompt = jreq.get("cache_prompt") ? jreq.get("cache_prompt")->as_bool(false) : false;
+            bool return_tokens = jreq.get("return_tokens") ? jreq.get("return_tokens")->as_bool(false) : false;
+            int n_probs = jreq.get("n_probs") ? jreq.get("n_probs")->as_int(0) : 0;
+
+            ++req_counter;
+            std::vector<float> logits;
+            int next_id = 0;
+            std::string err;
+            bool need_first_logits = (temp > 0.0f) || (n_probs > 0);
+            int cache_n = 0;
+            int pp_n = (int)prompt_ids.size();
+            double pp_ms = 0.0;
+            bool cache_hit = false;
+
+            if (cache_prompt) {
+                cache_hit = eng.restore_prompt_snapshot(prompt_ids, next_id,
+                                                        need_first_logits ? &logits : nullptr, err);
+                if (cache_hit) {
+                    cache_n = (int)prompt_ids.size();
+                    pp_n = 0;
+                }
+            }
+
+            if (!cache_hit) {
+                eng.reset_state();
+                eng.reset_stats();
+                auto t_pp0 = std::chrono::steady_clock::now();
+                if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_first_logits,
+                                        need_first_logits ? &logits : nullptr, &next_id, err)) {
+                    send_json_response(cli, 500, "Internal Server Error",
+                                       "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    nc_close_sock(cli);
+                    continue;
+                }
+                auto t_pp1 = std::chrono::steady_clock::now();
+                pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+                {
+                    std::string snap_err;
+                    if (!eng.save_prompt_snapshot(prompt_ids, next_id, need_first_logits ? &logits : nullptr, snap_err)) {
+                        std::fprintf(stderr, "[nc-http] warning: save_prompt_snapshot failed: %s\n", snap_err.c_str());
+                    }
+                }
+            }
+
+            std::vector<std::pair<int, double>> top_probs;
+            if (n_probs > 0 && !logits.empty()) {
+                int V = (int)logits.size();
+                int k = std::min(n_probs, V);
+                float max_l = logits[0];
+                for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
+                double sum_e = 0.0;
+                for (int i = 0; i < V; ++i) sum_e += std::exp((double)(logits[(size_t)i] - max_l));
+                std::vector<std::pair<float, int>> cands;
+                cands.reserve((size_t)V);
+                for (int i = 0; i < V; ++i) cands.push_back({logits[(size_t)i], i});
+                std::partial_sort(cands.begin(), cands.begin() + k, cands.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (int i = 0; i < k; ++i) {
+                    double pr = std::exp((double)(cands[(size_t)i].first - max_l)) / sum_e;
+                    top_probs.push_back({cands[(size_t)i].second, pr});
+                }
+            }
+
+            std::mt19937_64 rng(seed);
+            if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
+
+            eng.reset_stats();
+            std::vector<int> gen_ids;
+            gen_ids.reserve((size_t)n_predict);
+            int decode_steps = 0;
+            bool decode_failed = false;
+            auto t_tg0 = std::chrono::steady_clock::now();
+            while ((int)gen_ids.size() < n_predict) {
+                if (!ignore_eos && next_id == TekkenTokenizer::ID_EOS) break;
+                gen_ids.push_back(next_id);
+                if ((int)gen_ids.size() >= n_predict) break;
+                if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
+                                        temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                    std::fprintf(stderr, "[nc-http] /completion decode error: %s\n", err.c_str());
+                    decode_failed = true;
+                    break;
+                }
+                ++decode_steps;
+                if (temp > 0.0f) next_id = sample_fn(logits, temp, top_p, min_p, top_k, rng);
+            }
+            if (decode_failed) {
+                send_json_response(cli, 500, "Internal Server Error",
+                                   "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                nc_close_sock(cli);
+                continue;
+            }
+            auto t_tg1 = std::chrono::steady_clock::now();
+            double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+
+            double pp_tps = (pp_n > 0 && pp_ms > 0.0) ? ((double)pp_n / (pp_ms / 1000.0)) : 0.0;
+            double tg_tps = (decode_steps > 0 && tg_ms > 0.0) ? ((double)decode_steps / (tg_ms / 1000.0)) : 0.0;
+            const auto& st = eng.stats();
+            double hit_pct = st.total_expert_lookups > 0
+                ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
+            std::string content = tok.decode(gen_ids, false);
+
+            std::ostringstream body;
+            body << "{\"content\":\"" << json_escape(content) << "\""
+                 << ",\"stop\":true"
+                 << ",\"tokens_predicted\":" << gen_ids.size()
+                 << ",\"tokens_evaluated\":" << prompt_ids.size();
+            if (return_tokens) {
+                body << ",\"tokens\":[";
+                for (size_t i = 0; i < gen_ids.size(); ++i) {
+                    if (i) body << ',';
+                    body << gen_ids[i];
+                }
+                body << "]";
+            }
+            if (!top_probs.empty()) {
+                body << ",\"completion_probabilities\":[{\"id\":" << top_probs[0].first
+                     << ",\"probs\":[";
+                for (size_t i = 0; i < top_probs.size(); ++i) {
+                    if (i) body << ',';
+                    body << "{\"id\":" << top_probs[i].first
+                         << ",\"tok_str\":\"" << json_escape(tok.decode_token(top_probs[i].first, true)) << "\""
+                         << ",\"prob\":" << top_probs[i].second << "}";
+                }
+                body << "]}]";
+            }
+            body << ",\"timings\":{\"cache_n\":" << cache_n
+                 << ",\"prompt_n\":" << pp_n
+                 << ",\"prompt_ms\":" << pp_ms
+                 << ",\"prompt_per_second\":" << pp_tps
+                 << ",\"predicted_n\":" << gen_ids.size()
+                 << ",\"predicted_ms\":" << tg_ms
+                 << ",\"predicted_per_second\":" << tg_tps
+                 << ",\"vram_hit_pct\":" << hit_pct << "}}";
+            send_json_response(cli, 200, "OK", body.str());
+            std::fprintf(stderr,
+                "[nc-http] #%llu /completion cache=%d pp=%d (%.1f tok/s) tg=%d/%zu (%.2f tok/s) hit=%.1f%%\n",
+                (unsigned long long)req_counter, cache_n, pp_n, pp_tps,
+                decode_steps, gen_ids.size(), tg_tps, hit_pct);
+            std::fflush(stderr);
+            nc_close_sock(cli);
+            continue;
+        }
+
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}");
             nc_close_sock(cli);

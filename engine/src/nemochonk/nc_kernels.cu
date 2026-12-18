@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <float.h>
 
@@ -30,10 +31,29 @@ bool nc_device_has_bf16_tc(int dev_id) {
     return nc_device_sm_version(dev_id) >= 80;
 }
 
-static int current_device_sm() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    return nc_device_sm_version(dev);
+bool nc_device_has_fp16_tc(int dev_id) {
+    return nc_device_sm_version(dev_id) >= 70;
+}
+
+bool nc_use_fp32_prefill(int dev_id) {
+    static int env_mode = -2;
+    if (env_mode == -2) {
+        const char* f32 = std::getenv("STRATA_NC_PREFILL_FP32");
+        const char* f16 = std::getenv("STRATA_NC_PREFILL_FP16");
+        if (f32 && std::atoi(f32) != 0) env_mode = 1;
+        else if (f16 && std::atoi(f16) != 0) env_mode = 0;
+        else env_mode = -1;
+    }
+    if (env_mode >= 0) return env_mode == 1;
+    return nc_device_sm_version(dev_id) < 70;
+}
+
+static inline void nc_check_cublas(cublasStatus_t st, const char* where) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[nc] FATAL cuBLAS error %d in %s\n", (int)st, where);
+        std::fflush(stderr);
+        std::abort();
+    }
 }
 
 // ---- Cross-SM (sm_75..sm_120) bit-exact BF16 device helpers ----
@@ -744,7 +764,7 @@ void nc_split_2_bf16(const __nv_bfloat16* fused,
     k_split_2_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(fused, o0, d0, o1, d1, T);
 }
 
-// ---- Turing sm_75 BF16 <-> FP16 conversion helpers for FP16 Tensor Core cuBLAS fallback ----
+// ---- Turing sm_75 (FP16-TC) and Pascal sm_61 (FP32-SIMT) conversion helpers ----
 __global__ void k_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2half(nc_bf16_to_f32_dev(in[i]));
@@ -753,6 +773,16 @@ __global__ void k_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __re
 __global__ void k_f16_to_bf16(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = nc_f32_to_bf16_dev(__half2float(in[i]));
+}
+
+__global__ void k_bf16_to_f32_cvt(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = nc_bf16_to_f32_dev(in[i]);
+}
+
+__global__ void k_f32_to_bf16_cvt(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = nc_f32_to_bf16_dev(in[i]);
 }
 
 // ============================================================================
@@ -854,8 +884,10 @@ void nc_bf16_linear(cublasHandle_t handle,
     }
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
-    if (current_device_sm() >= 80) {
-        cublasGemmEx(handle,
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (nc_device_has_bf16_tc(dev) && !nc_use_fp32_prefill(dev)) {
+        nc_check_cublas(cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,
                      &alpha,
@@ -863,16 +895,33 @@ void nc_bf16_linear(cublasHandle_t handle,
                      A, CUDA_R_16BF, K,
                      &beta,
                      C, CUDA_R_16BF, N,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear bf16");
+    } else if (sm75_scratch != nullptr && nc_use_fp32_prefill(dev)) {
+        float* w_f32 = reinterpret_cast<float*>(sm75_scratch);
+        float* a_f32 = w_f32 + (int64_t)N * K;
+        float* c_f32 = a_f32 + (int64_t)M * K;
+        int64_t nw = (int64_t)N * K, na = (int64_t)M * K, nc = (int64_t)M * N;
+        k_bf16_to_f32_cvt<<<(int)((nw + 255) / 256), 256, 0, stream>>>(W, w_f32, nw);
+        k_bf16_to_f32_cvt<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f32, na);
+        nc_check_cublas(cublasGemmEx(handle,
+                     CUBLAS_OP_T, CUBLAS_OP_N,
+                     N, M, K,
+                     &alpha,
+                     w_f32, CUDA_R_32F, K,
+                     a_f32, CUDA_R_32F, K,
+                     &beta,
+                     c_f32, CUDA_R_32F, N,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_bf16_linear f32");
+        k_f32_to_bf16_cvt<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f32, C, nc);
     } else if (sm75_scratch != nullptr) {
-        // Turing sm_75: FP16 Tensor Cores with FP32 accumulation (avoids CUBLAS_STATUS_ARCH_MISMATCH on BF16)
         __half* w_f16 = reinterpret_cast<__half*>(sm75_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         __half* c_f16 = a_f16 + (int64_t)M * K;
         int64_t nw = (int64_t)N * K, na = (int64_t)M * K, nc = (int64_t)M * N;
         k_bf16_to_f16<<<(int)((nw + 255) / 256), 256, 0, stream>>>(W, w_f16, nw);
         k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, na);
-        cublasGemmEx(handle,
+        const cublasGemmAlgo_t algo = nc_device_has_fp16_tc(dev) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+        nc_check_cublas(cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,
                      &alpha,
@@ -880,7 +929,7 @@ void nc_bf16_linear(cublasHandle_t handle,
                      a_f16, CUDA_R_16F, K,
                      &beta,
                      c_f16, CUDA_R_16F, N,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUBLAS_COMPUTE_32F, algo), "nc_bf16_linear f16");
         k_f16_to_bf16<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f16, C, nc);
     } else {
         // Safe fallback if no sm_75 scratch supplied
@@ -906,8 +955,10 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
     }
     cublasSetStream(handle, stream);
     const float alpha = 1.0f, beta = 0.0f;
-    if (current_device_sm() >= 80) {
-        cublasGemmEx(handle,
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (nc_device_has_bf16_tc(dev) && !nc_use_fp32_prefill(dev)) {
+        nc_check_cublas(cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,
                      &alpha,
@@ -915,14 +966,30 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                      A, CUDA_R_16BF, K,
                      &beta,
                      C, CUDA_R_32F, N,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "nc_bf16_linear_f32 bf16");
+    } else if (sm75_scratch != nullptr && nc_use_fp32_prefill(dev)) {
+        float* w_f32 = reinterpret_cast<float*>(sm75_scratch);
+        float* a_f32 = w_f32 + (int64_t)N * K;
+        int64_t nw = (int64_t)N * K, na = (int64_t)M * K;
+        k_bf16_to_f32_cvt<<<(int)((nw + 255) / 256), 256, 0, stream>>>(W, w_f32, nw);
+        k_bf16_to_f32_cvt<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f32, na);
+        nc_check_cublas(cublasGemmEx(handle,
+                     CUBLAS_OP_T, CUBLAS_OP_N,
+                     N, M, K,
+                     &alpha,
+                     w_f32, CUDA_R_32F, K,
+                     a_f32, CUDA_R_32F, K,
+                     &beta,
+                     C, CUDA_R_32F, N,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_bf16_linear_f32 f32");
     } else if (sm75_scratch != nullptr) {
         __half* w_f16 = reinterpret_cast<__half*>(sm75_scratch);
         __half* a_f16 = w_f16 + (int64_t)N * K;
         int64_t nw = (int64_t)N * K, na = (int64_t)M * K;
         k_bf16_to_f16<<<(int)((nw + 255) / 256), 256, 0, stream>>>(W, w_f16, nw);
         k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, na);
-        cublasGemmEx(handle,
+        const cublasGemmAlgo_t algo = nc_device_has_fp16_tc(dev) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+        nc_check_cublas(cublasGemmEx(handle,
                      CUBLAS_OP_T, CUBLAS_OP_N,
                      N, M, K,
                      &alpha,
@@ -930,7 +997,7 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                      a_f16, CUDA_R_16F, K,
                      &beta,
                      C, CUDA_R_32F, N,
-                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     CUBLAS_COMPUTE_32F, algo), "nc_bf16_linear_f32 f16");
     } else {
         for (int m = 0; m < M; m += 4) {
             int mc = (M - m < 4) ? (M - m) : 4;
@@ -1092,6 +1159,17 @@ __global__ void k_fp8_block32_dequant_f16(const uint8_t* __restrict__ W_fp8,
     W_f16[idx] = __float2half(v);
 }
 
+__global__ void k_fp8_block32_dequant_f32(const uint8_t* __restrict__ W_fp8,
+                                          const uint8_t* __restrict__ W_e8m0,
+                                          float* __restrict__ W_f32,
+                                          int N, int K) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)N * K;
+    if (idx >= total) return;
+    int64_t blk = idx >> 5;
+    W_f32[idx] = d_fp8_e4m3_to_f32(W_fp8[idx]) * d_e8m0_to_f32(W_e8m0[blk]);
+}
+
 void nc_linear(cublasHandle_t handle,
                const __nv_bfloat16* A, const NcLinearWeight& W,
                __nv_bfloat16* C, int M,
@@ -1114,9 +1192,24 @@ void nc_linear(cublasHandle_t handle,
         return;
     }
     int64_t total = (int64_t)W.N * W.K;
-    if (current_device_sm() >= 80) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (nc_device_has_bf16_tc(dev) && !nc_use_fp32_prefill(dev)) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
         nc_bf16_linear(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
+    } else if (nc_use_fp32_prefill(dev)) {
+        float* w_f32 = reinterpret_cast<float*>(scratch);
+        float* a_f32 = w_f32 + total;
+        float* c_f32 = a_f32 + (int64_t)M * W.K;
+        k_fp8_block32_dequant_f32<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, w_f32, W.N, W.K);
+        int64_t na = (int64_t)M * W.K, nc = (int64_t)M * W.N;
+        k_bf16_to_f32_cvt<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f32, na);
+        cublasSetStream(handle, stream);
+        const float alpha = 1.0f, beta = 0.0f;
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
+                     w_f32, CUDA_R_32F, W.K, a_f32, CUDA_R_32F, W.K, &beta,
+                     c_f32, CUDA_R_32F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_linear fp8 f32");
+        k_f32_to_bf16_cvt<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f32, C, nc);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(scratch);
         __half* a_f16 = w_f16 + total;
@@ -1126,9 +1219,10 @@ void nc_linear(cublasHandle_t handle,
         k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, na);
         cublasSetStream(handle, stream);
         const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
+        const cublasGemmAlgo_t algo = nc_device_has_fp16_tc(dev) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
                      w_f16, CUDA_R_16F, W.K, a_f16, CUDA_R_16F, W.K, &beta,
-                     c_f16, CUDA_R_16F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     c_f16, CUDA_R_16F, W.N, CUBLAS_COMPUTE_32F, algo), "nc_linear fp8 f16");
         k_f16_to_bf16<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_f16, C, nc);
     }
 }
@@ -1155,9 +1249,22 @@ void nc_linear_f32(cublasHandle_t handle,
         return;
     }
     int64_t total = (int64_t)W.N * W.K;
-    if (current_device_sm() >= 80) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (nc_device_has_bf16_tc(dev) && !nc_use_fp32_prefill(dev)) {
         k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
         nc_bf16_linear_f32(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
+    } else if (nc_use_fp32_prefill(dev)) {
+        float* w_f32 = reinterpret_cast<float*>(scratch);
+        float* a_f32 = w_f32 + total;
+        k_fp8_block32_dequant_f32<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, w_f32, W.N, W.K);
+        int64_t na = (int64_t)M * W.K;
+        k_bf16_to_f32_cvt<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f32, na);
+        cublasSetStream(handle, stream);
+        const float alpha = 1.0f, beta = 0.0f;
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
+                     w_f32, CUDA_R_32F, W.K, a_f32, CUDA_R_32F, W.K, &beta,
+                     C, CUDA_R_32F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "nc_linear_f32 fp8 f32");
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(scratch);
         __half* a_f16 = w_f16 + total;
@@ -1166,9 +1273,10 @@ void nc_linear_f32(cublasHandle_t handle,
         k_bf16_to_f16<<<(int)((na + 255) / 256), 256, 0, stream>>>(A, a_f16, na);
         cublasSetStream(handle, stream);
         const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
+        const cublasGemmAlgo_t algo = nc_device_has_fp16_tc(dev) ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+        nc_check_cublas(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, W.N, M, W.K, &alpha,
                      w_f16, CUDA_R_16F, W.K, a_f16, CUDA_R_16F, W.K, &beta,
-                     C, CUDA_R_32F, W.N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                     C, CUDA_R_32F, W.N, CUBLAS_COMPUTE_32F, algo), "nc_linear_f32 fp8 f16");
     }
 }
 

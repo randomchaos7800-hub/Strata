@@ -87,6 +87,13 @@ public:
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
 
+    // Host-RAM GDP state snapshot for bit-exact cache_prompt reuse (0 VRAM overhead)
+    bool save_prompt_snapshot(const std::vector<int>& prompt_ids, int first_next_id,
+                              const std::vector<float>* first_logits, std::string& err);
+    bool restore_prompt_snapshot(const std::vector<int>& prompt_ids, int& out_first_next_id,
+                                 std::vector<float>* out_first_logits, std::string& err);
+    void clear_prompt_snapshot();
+
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
     // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.

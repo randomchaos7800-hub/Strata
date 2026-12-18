@@ -11,8 +11,10 @@
 
 namespace strata::nemochonk {
 
-// Runtime SM capability query (cached per device): true on sm_80+ (Ampere/Ada/Hopper/Blackwell), false on sm_75 (Turing)
+// Runtime SM capability query (cached per device): BF16-TC on sm_80+, FP16-TC on sm_70+, FP32-SIMT on sm_61 Pascal
 bool nc_device_has_bf16_tc(int dev_id);
+bool nc_device_has_fp16_tc(int dev_id);
+bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
 
 // Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])
@@ -141,6 +143,9 @@ void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream);
 
 void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
+                       int64_t total_elems, cudaStream_t stream);
+
+void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
                        int64_t total_elems, cudaStream_t stream);
 
 void nc_kquant_linear(cublasHandle_t handle,

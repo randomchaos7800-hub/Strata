@@ -500,6 +500,17 @@ struct NcEngine::Impl {
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
     std::vector<DsaCache> dsa_caches;
+
+    struct GdpSnapLayer {
+        std::vector<uint16_t> q_conv, k_conv, v_conv;
+        std::vector<float> ssm;
+    };
+    bool prompt_snap_valid = false;
+    int prompt_snap_pos = 0;
+    int prompt_snap_next_id = 0;
+    std::vector<int> prompt_snap_ids;
+    std::vector<float> prompt_snap_logits;
+    std::vector<GdpSnapLayer> prompt_snap_gdp;
     MtpWeights mtp;
 
     std::unique_ptr<uint8_t[]> tok_emb_raw;
@@ -2362,6 +2373,10 @@ void NcEngine::unload() {
     impl_->st.close();
     impl_->gguf.close();
     impl_->is_gguf = false;
+    impl_->prompt_snap_valid = false;
+    impl_->prompt_snap_ids.clear();
+    impl_->prompt_snap_logits.clear();
+    impl_->prompt_snap_gdp.clear();
     cur_pos_ = 0;
 }
 
@@ -2842,7 +2857,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
         size_t fb1 = 0;
         cudaMemGetInfo(&fb1, &tb);
-        placement_.dense_gib[(size_t)(n_gpus - 1)] += (double)(fb0 - fb1) / (1024.0 * 1024.0 * 1024.0);
+        placement_.dense_gib[(size_t)(n_gpus - 1)] += (double)(fb0 > fb1 ? (fb0 - fb1) : 0) / (1024.0 * 1024.0 * 1024.0);
     }
 
     // Allocate reusable FP8/K-quant prefill dequant scratch (sm_80+) OR Turing sm_75 FP16 TC scratch + promo ring
@@ -2851,7 +2866,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         size_t need = 0;
         size_t max_q = std::max(g.max_fp8_elems, g.max_deq_elems);
-        if (!g.has_bf16_tc) {
+        const bool fp32_pf = nc_use_fp32_prefill(g.dev_id);
+        if (fp32_pf) {
+            need = (std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io) * 2u;
+        } else if (!g.has_bf16_tc) {
             need = std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io;
         } else if (max_q > 0) {
             need = max_q;
@@ -3025,8 +3043,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded);
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
+            const char* pf_tag = nc_use_fp32_prefill(g.dev_id) ? "FP32-SIMT"
+                               : (g.has_bf16_tc ? "BF16-TC" : (nc_device_has_fp16_tc(g.dev_id) ? "FP16-TC" : "FP16-SIMT"));
             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",
-                         opts.gpu_ids[(size_t)gi], g.dev_name.c_str(), g.sm_version, g.has_bf16_tc ? "BF16-TC" : "FP16-TC",
+                         opts.gpu_ids[(size_t)gi], g.dev_name.c_str(), g.sm_version, pf_tag,
                          placement_.block_start[(size_t)gi], placement_.block_end[(size_t)gi] - 1,
                          placement_.dense_gib[(size_t)gi], placement_.kv_state_gib[(size_t)gi],
                          placement_.expert_vram_gib[(size_t)gi],
@@ -3049,6 +3069,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 }
 
 void NcEngine::reset_state() {
+    clear_prompt_snapshot();
     cur_pos_ = 0;
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
@@ -3067,6 +3088,76 @@ void NcEngine::reset_state() {
         cudaSetDevice(g.dev_id);
         cudaStreamSynchronize(g.stream);
     }
+}
+
+void NcEngine::clear_prompt_snapshot() {
+    impl_->prompt_snap_valid = false;
+    impl_->prompt_snap_ids.clear();
+    impl_->prompt_snap_logits.clear();
+}
+
+bool NcEngine::save_prompt_snapshot(const std::vector<int>& prompt_ids, int first_next_id,
+                                    const std::vector<float>* first_logits, std::string& err) {
+    impl_->prompt_snap_valid = false;
+    const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
+    const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
+    const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3;
+    const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
+    impl_->prompt_snap_gdp.resize((size_t)cfg_.num_gdp_layers);
+    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+        const auto& bw = impl_->blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        const auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+        auto& dst = impl_->prompt_snap_gdp[(size_t)bw.spec.gdp_idx];
+        dst.q_conv.resize(q_sz); dst.k_conv.resize(k_sz); dst.v_conv.resize(v_sz); dst.ssm.resize(s_sz);
+        NC_CUDA_CHECK(cudaMemcpyAsync(dst.q_conv.data(), gs.q_conv, q_sz * 2, cudaMemcpyDeviceToHost, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(dst.k_conv.data(), gs.k_conv, k_sz * 2, cudaMemcpyDeviceToHost, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(dst.v_conv.data(), gs.v_conv, v_sz * 2, cudaMemcpyDeviceToHost, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(dst.ssm.data(), gs.ssm, s_sz * sizeof(float), cudaMemcpyDeviceToHost, g.stream));
+    }
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    }
+    impl_->prompt_snap_ids = prompt_ids;
+    impl_->prompt_snap_pos = cur_pos_;
+    impl_->prompt_snap_next_id = first_next_id;
+    if (first_logits) impl_->prompt_snap_logits = *first_logits;
+    else impl_->prompt_snap_logits.clear();
+    impl_->prompt_snap_valid = true;
+    return true;
+}
+
+bool NcEngine::restore_prompt_snapshot(const std::vector<int>& prompt_ids, int& out_first_next_id,
+                                       std::vector<float>* out_first_logits, std::string& err) {
+    if (!impl_->prompt_snap_valid || impl_->prompt_snap_ids != prompt_ids) return false;
+    if (out_first_logits != nullptr && impl_->prompt_snap_logits.empty()) return false;
+    const size_t q_sz = (size_t)cfg_.gdp_q_dim() * 3;
+    const size_t k_sz = (size_t)cfg_.gdp_k_dim() * 3;
+    const size_t v_sz = (size_t)cfg_.gdp_v_dim() * 3;
+    const size_t s_sz = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim;
+    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+        const auto& bw = impl_->blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+        const auto& src = impl_->prompt_snap_gdp[(size_t)bw.spec.gdp_idx];
+        NC_CUDA_CHECK(cudaMemcpyAsync(gs.q_conv, src.q_conv.data(), q_sz * 2, cudaMemcpyHostToDevice, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gs.k_conv, src.k_conv.data(), k_sz * 2, cudaMemcpyHostToDevice, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gs.v_conv, src.v_conv.data(), v_sz * 2, cudaMemcpyHostToDevice, g.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gs.ssm, src.ssm.data(), s_sz * sizeof(float), cudaMemcpyHostToDevice, g.stream));
+    }
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+    }
+    cur_pos_ = impl_->prompt_snap_pos;
+    out_first_next_id = impl_->prompt_snap_next_id;
+    if (out_first_logits) *out_first_logits = impl_->prompt_snap_logits;
+    return true;
 }
 
 bool NcEngine::forward_tokens(const int* token_ids, int T,
