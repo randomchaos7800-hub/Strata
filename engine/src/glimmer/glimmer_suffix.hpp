@@ -145,6 +145,10 @@ public:
     // Probe-first gate for cards with no INT8 tensor cores, where a W-wide verify costs close to W single
     // steps: a suffix run opens 4 wide (3 offered tokens) and goes wide only right after a round that
     // accepted every offered token. Off by default; the engine turns it on per card.
+    // Which runs get the gate: `--suffix auto` (suffix_mode < 0) on Pascal (compute capability 6.x).
+    static bool wants_probe_first(int suffix_mode, int sm_major) noexcept {
+        return suffix_mode < 0 && sm_major == 6;
+    }
     void set_probe_first(bool on) noexcept {
         probe_first_ = on;
         prev_round_full_ = false;

@@ -3010,6 +3010,12 @@ static void test_suffix_peek_commit() {
     // Probe-first gate (Pascal): 4 wide until a round accepts every offered token, re-armed by any other round.
     SuffixDrafter gate;
     CHECK_EQ(gate.gate_width(16), 16, "gate must be off by default");
+    CHECK_TRUE(SuffixDrafter::wants_probe_first(-1, 6), "--suffix auto on Pascal gets the gate");
+    CHECK_TRUE(!SuffixDrafter::wants_probe_first(1, 6), "--suffix 1 on Pascal keeps the plain widths");
+    CHECK_TRUE(!SuffixDrafter::wants_probe_first(0, 6), "--suffix 0 never gets the gate");
+    CHECK_TRUE(!SuffixDrafter::wants_probe_first(-1, 7) && !SuffixDrafter::wants_probe_first(-1, 8) &&
+                   !SuffixDrafter::wants_probe_first(-1, 12) && !SuffixDrafter::wants_probe_first(-1, 5),
+               "--suffix auto on other architectures keeps the plain widths");
     gate.set_probe_first(true);
     CHECK_EQ(gate.gate_width(16), 4, "first wide round must be capped at 4");
     CHECK_EQ(gate.gate_width(64), 4, "first Wide-64 round must be capped at 4");

@@ -1622,7 +1622,7 @@ struct GlimmerEngine::Impl {
         }
         // Pascal has no INT8 tensor cores: a 16-wide verify costs about ten decode steps there, so under
         // `--suffix auto` a suffix run opens 4 wide. `--suffix 1` keeps the plain widths.
-        suffix.set_probe_first(opts.suffix_mode < 0 && preq.sm_major == 6);
+        suffix.set_probe_first(SuffixDrafter::wants_probe_first(opts.suffix_mode, preq.sm_major));
 
         // FP8 / MXFP8 / NVFP4 tiled TC prefill policy (SM89/90/120/121).
         const bool sm_has_fp8 = (preq.sm_major > 8) || (preq.sm_major == 8 && preq.sm_minor >= 9);
