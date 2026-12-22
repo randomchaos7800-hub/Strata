@@ -2114,9 +2114,7 @@ __device__ __forceinline__ void q81_dot_iq2xs(const uint8_t* const (&wr)[R], int
     const int ib32 = lane & 7;
     const int grp0 = sbl << 3;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
-    const uint8_t* row_p[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) row_p[r] = wr[r] + (size_t)74u * (size_t)(k_start * 4 + sbl);
+    size_t off = (size_t)74u * (size_t)(k_start * 4 + sbl);
     const size_t step_b = (size_t)74u * (size_t)(k_step * 4);
 #endif
     #pragma unroll 1
@@ -2129,8 +2127,7 @@ __device__ __forceinline__ void q81_dot_iq2xs(const uint8_t* const (&wr)[R], int
         #pragma unroll
         for (int r = 0; r < R; ++r) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
-            const uint8_t* p = ok ? row_p[r] : wr[r];
-            row_p[r] += step_b;
+            const uint8_t* p = wr[r] + (ok ? off : 0u);
 #else
             const uint8_t* p = wr[r] + (size_t)74u * (ok ? sb : 0);
 #endif
@@ -2142,6 +2139,9 @@ __device__ __forceinline__ void q81_dot_iq2xs(const uint8_t* const (&wr)[R], int
                 scb[r] = pdl::ld_cs_u8(p + 66u + (size_t)ib32);
             }
         }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        off += step_b;
+#endif
         if (ok) {
             const int blk = (sb << 3) + ib32;
             if constexpr (NC == 1) {
@@ -2243,9 +2243,7 @@ __device__ __forceinline__ void q81_dot_iq2s(const uint8_t* const (&wr)[R], int 
     const int ib32 = lane & 7;
     const int grp0 = sbl << 3;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
-    const uint8_t* row_p[R];
-    #pragma unroll
-    for (int r = 0; r < R; ++r) row_p[r] = wr[r] + (size_t)82u * (size_t)(k_start * 4 + sbl);
+    size_t off = (size_t)82u * (size_t)(k_start * 4 + sbl);
     const size_t step_b = (size_t)82u * (size_t)(k_step * 4);
 #endif
     #pragma unroll 1
@@ -2258,8 +2256,7 @@ __device__ __forceinline__ void q81_dot_iq2s(const uint8_t* const (&wr)[R], int 
         #pragma unroll
         for (int r = 0; r < R; ++r) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
-            const uint8_t* p = ok ? row_p[r] : wr[r];
-            row_p[r] += step_b;
+            const uint8_t* p = wr[r] + (ok ? off : 0u);
 #else
             const uint8_t* p = wr[r] + (size_t)82u * (ok ? sb : 0);
 #endif
@@ -2272,6 +2269,9 @@ __device__ __forceinline__ void q81_dot_iq2s(const uint8_t* const (&wr)[R], int 
                 scb[r] = pdl::ld_cs_u8(p + 74u + (size_t)ib32);
             }
         }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        off += step_b;
+#endif
         if (ok) {
             const int blk = (sb << 3) + ib32;
             if constexpr (NC == 1) {
