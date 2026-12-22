@@ -3007,11 +3007,30 @@ static void test_suffix_peek_commit() {
     sd.commit(4, miss, -1);
     CHECK_TRUE(!csd.peek(16).has_draft(), "Non-matching 4-gram must return no draft");
 
-    CHECK_TRUE(SuffixDrafter::probe_first_width(16, false) == 4 && SuffixDrafter::probe_first_width(64, false) == 4,
-               "probe_first_width must cap an unproven wide round at 4");
-    CHECK_TRUE(SuffixDrafter::probe_first_width(16, true) == 16 && SuffixDrafter::probe_first_width(4, false) == 4 &&
-                   SuffixDrafter::probe_first_width(2, false) == 2 && SuffixDrafter::probe_first_width(0, false) == 0,
-               "probe_first_width must keep a proven or narrow width");
+    // Probe-first gate (Pascal): 4 wide until a round accepts every offered token, re-armed by any other round.
+    SuffixDrafter gate;
+    CHECK_EQ(gate.gate_width(16), 16, "gate must be off by default");
+    gate.set_probe_first(true);
+    CHECK_EQ(gate.gate_width(16), 4, "first wide round must be capped at 4");
+    CHECK_EQ(gate.gate_width(64), 4, "first Wide-64 round must be capped at 4");
+    CHECK_EQ(gate.gate_width(4), 4, "W=4 passes the gate");
+    CHECK_EQ(gate.gate_width(2), 2, "W=2 passes the gate");
+    gate.note_round(4, 3);
+    CHECK_EQ(gate.gate_width(16), 16, "a fully accepted probe must open the wide width");
+    gate.note_round(16, 15);
+    CHECK_EQ(gate.gate_width(64), 64, "a fully accepted wide round keeps the wide width");
+    gate.note_round(16, 7);
+    CHECK_EQ(gate.gate_width(16), 4, "a partly accepted round must re-arm the probe");
+    gate.note_round(4, 3);
+    gate.note_round(1, 0);
+    CHECK_EQ(gate.gate_width(16), 4, "a width-1 step must re-arm the probe");
+    gate.note_round(4, 3);
+    gate.reset(prompt);
+    CHECK_EQ(gate.gate_width(16), 4, "reset() must re-arm the probe and keep the gate on");
+    gate.set_probe_first(false);
+    gate.note_round(16, 0);
+    CHECK_EQ(gate.gate_width(16), 16, "with the gate off every width passes");
+
     std::printf("[PASS] test_suffix_peek_commit\n");
 }
 

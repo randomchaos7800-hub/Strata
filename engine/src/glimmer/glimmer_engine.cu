@@ -1620,6 +1620,9 @@ struct GlimmerEngine::Impl {
             const char* es = std::getenv("GLIMMER_SUFFIX");
             use_suffix = (es == nullptr || std::atoi(es) != 0);
         }
+        // Pascal has no INT8 tensor cores: a 16-wide verify costs about ten decode steps there, so under
+        // `--suffix auto` a suffix run opens 4 wide. `--suffix 1` keeps the plain widths.
+        suffix.set_probe_first(opts.suffix_mode < 0 && preq.sm_major == 6);
 
         // FP8 / MXFP8 / NVFP4 tiled TC prefill policy (SM89/90/120/121).
         const bool sm_has_fp8 = (preq.sm_major > 8) || (preq.sm_major == 8 && preq.sm_minor >= 9);
@@ -7158,8 +7161,6 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     } else if (suffix_active) {
         // Standalone Adaptive Suffix Lookahead (W in {1, 2, 4, 8, 16, 32, 64}, ZERO DFlash-2 required!).
-        const bool suffix_probe_first = (impl_->ws[0].sm_major == 6);  // Pascal: no tensor-core verify
-        bool suffix_prev_full = false;
         while (static_cast<int>(generated.size()) < max_tokens &&
                tok != cfg.eos_id && tok != cfg.eot_id &&
                pos < impl_->max_ctx) {
@@ -7178,9 +7179,9 @@ std::vector<int32_t> GlimmerEngine::generate(
             } else if (sp.has_draft()) {
                 W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_width, 16));
             }
-            if (suffix_probe_first) W = SuffixDrafter::probe_first_width(W, suffix_prev_full);
+            W = impl_->suffix.gate_width(W);
             if (W < 2) {
-                suffix_prev_full = false;
+                impl_->suffix.note_round(1, 0);
                 impl_->suffix.tick_dflash_round();
                 if (!emit_one_width1(/*capture_taps=*/false)) break;
                 continue;
@@ -7221,9 +7222,9 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
 
             stats.suffix_accepted += accepted;
+            impl_->suffix.note_round(W, accepted);
             const int commit_n = accepted + 1;
             pos += commit_n;
-            suffix_prev_full = (accepted == W - 1);
 
             const int prev_gen = static_cast<int>(generated.size());
             const int offer_cap = std::min(W - 1, std::max(0, max_tokens - prev_gen));

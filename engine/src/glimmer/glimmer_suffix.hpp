@@ -114,6 +114,7 @@ public:
         cursor_pos_ = -1;
         cursor_locked_ = false;
         miss_cooldown_ = 0;
+        prev_round_full_ = false;
         for (int32_t t : prompt) push_one(t, /*is_gen=*/false);
     }
 
@@ -141,6 +142,21 @@ public:
         if (miss_cooldown_ > 0) --miss_cooldown_;
     }
 
+    // Probe-first gate for cards with no INT8 tensor cores, where a W-wide verify costs close to W single
+    // steps: a suffix run opens 4 wide (3 offered tokens) and goes wide only right after a round that
+    // accepted every offered token. Off by default; the engine turns it on per card.
+    void set_probe_first(bool on) noexcept {
+        probe_first_ = on;
+        prev_round_full_ = false;
+    }
+    bool probe_first() const noexcept { return probe_first_; }
+    int gate_width(int w) const noexcept {
+        return (probe_first_ && w > 4 && !prev_round_full_) ? 4 : w;
+    }
+    void note_round(int width, int accepted) noexcept {
+        prev_round_full_ = (width >= 2 && accepted == width - 1);
+    }
+
     size_t history_size() const noexcept { return hist_.size(); }
     int cursor_pos() const noexcept { return cursor_pos_; }
     bool cursor_locked() const noexcept { return cursor_locked_; }
@@ -157,12 +173,6 @@ public:
         if (lim >= 2)  return 2;
         if (lim >= 1)  return 1;
         return 0;
-    }
-
-    // Standalone suffix width on a card with no INT8 tensor cores, where a W-wide verify costs close to
-    // W single steps: offer 3 tokens first and go wide only right after a round that accepted every token.
-    static int probe_first_width(int w, bool prev_round_full) noexcept {
-        return (w > 4 && !prev_round_full) ? 4 : w;
     }
 
     // Strictly read-only suffix lookup using hist_.back() as anchor.
@@ -423,6 +433,8 @@ private:
     int cursor_pos_ = -1;
     bool cursor_locked_ = false;
     int miss_cooldown_ = 0;
+    bool probe_first_ = false;
+    bool prev_round_full_ = false;
 };
 
 } // namespace strata::glimmer
