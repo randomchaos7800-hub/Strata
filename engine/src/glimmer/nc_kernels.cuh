@@ -227,6 +227,11 @@ void glimmer_quantize_q8_1(const float* x_f32, void* x_q8_1, int K, int T, cudaS
 bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
                        int K, int N, int T, cudaStream_t stream);
 
+// sm_61-only wide-NC (NC=2/4/8) SMEM-staged Q8_1 DP4A GEMM for T=2..16 verify.
+bool glimmer_sm61_wide_supports(int qtype, int K, int N);
+bool glimmer_gemv_q8_1_sm61_wide(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
+                                 int K, int N, int T, int max_nc, cudaStream_t stream);
+
 // Fused heterogeneous FFN SwiGLU GEMV: Y_act = SiLU(X * W_gate^T) * (X * W_up^T).
 // Supports both homogeneous (qtype_gate == qtype_up, dual-row weight MLP) and mixed GSQ-RCO pairs.
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
