@@ -3223,8 +3223,7 @@ struct GlimmerEngine::Impl {
             }
             const bool is_sm61 = (w.sm_major == 6 && w.sm_minor == 1);
             if (mat.d_repack != nullptr && mat.repack_mode >= 0 &&
-                r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream,
-                                   is_sm61 ? 8 : 4)) {
+                r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream, is_sm61 ? 8 : 4)) {
                 return;
             }
             if (is_sm61 && T >= 4 &&
@@ -3452,9 +3451,11 @@ struct GlimmerEngine::Impl {
             prof_op_cat = -1;
             return;
         }
-        const bool is_sm61_ffn = (w.sm_major == 6 && w.sm_minor == 1);
+        const bool sm61_wide_ffn = (w.sm_major == 6 && w.sm_minor == 1 &&
+                                    glimmer_sm61_wide_supports(lw.wffn_gate.qtype, H, ff_dim) &&
+                                    glimmer_sm61_wide_supports(lw.wffn_up.qtype, H, ff_dim));
         const bool can_fused_swiglu_gemv =
-            (T >= 1 && T <= (is_sm61_ffn ? 1 : 3) &&
+            (T >= 1 && T <= (sm61_wide_ffn ? 1 : 3) &&
              !lw.wffn_gate.nvfp4_prepacked && !lw.wffn_up.nvfp4_prepacked &&
              !lw.wffn_down.nvfp4_prepacked &&
              !is_float_qtype(lw.wffn_gate.qtype) && !is_float_qtype(lw.wffn_up.qtype) &&

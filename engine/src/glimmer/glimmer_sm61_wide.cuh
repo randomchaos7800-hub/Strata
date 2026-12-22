@@ -10,28 +10,17 @@ __host__ __device__ constexpr bool sm61_smem_wide_supported() {
            QT == NcQuantType::IQ3_XXS || QT == NcQuantType::IQ3_S || QT == NcQuantType::IQ1_M ||
            QT == NcQuantType::IQ1_S || QT == NcQuantType::Q2_0 || QT == NcQuantType::Q2_K || QT == NcQuantType::Q3_K;
 }
-
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
 __device__ __forceinline__ int sm61_dp4a_4(const int* w, int2 a01, int2 a23) {
-    int s = GLIMMER_DP4A(w[1], a01.y, GLIMMER_DP4A(w[0], a01.x, 0));
-    return GLIMMER_DP4A(w[3], a23.y, GLIMMER_DP4A(w[2], a23.x, s));
+    return GLIMMER_DP4A(w[3], a23.y, GLIMMER_DP4A(w[2], a23.x, GLIMMER_DP4A(w[1], a01.y, GLIMMER_DP4A(w[0], a01.x, 0))));
 }
 __device__ __forceinline__ int sm61_dp4a_8(const int* w, int2 a01, int2 a23, int2 a45, int2 a67) {
-    int s = GLIMMER_DP4A(w[5], a45.y, GLIMMER_DP4A(w[4], a45.x, sm61_dp4a_4(w, a01, a23)));
-    return GLIMMER_DP4A(w[7], a67.y, GLIMMER_DP4A(w[6], a67.x, s));
+    return GLIMMER_DP4A(w[7], a67.y, GLIMMER_DP4A(w[6], a67.x, GLIMMER_DP4A(w[5], a45.y, GLIMMER_DP4A(w[4], a45.x, sm61_dp4a_4(w, a01, a23)))));
 }
-
-__device__ __forceinline__ int sm61_sum_i2(int2 a) {
-    return GLIMMER_DP4A(0x01010101, a.y, GLIMMER_DP4A(0x01010101, a.x, 0));
-}
-__device__ __forceinline__ float sm61_shfl_f16(const uint8_t* p, bool cond, int grp0) {
-    return __shfl_sync(0xFFFFFFFFu, cond ? pdl::ld_cs_f16_f32(p) : 0.0f, grp0);
-}
-
+__device__ __forceinline__ int sm61_sum_i2(int2 a) { return GLIMMER_DP4A(0x01010101, a.y, GLIMMER_DP4A(0x01010101, a.x, 0)); }
+__device__ __forceinline__ float sm61_shfl_f16(const uint8_t* p, bool cond, int grp0) { return __shfl_sync(0xFFFFFFFFu, cond ? pdl::ld_cs_f16_f32(p) : 0.0f, grp0); }
 template <int NC, int NTHREADS>
-__device__ __forceinline__ void sm61_stage_act32_i2(
-    const Q81Block* __restrict__ X, int nb32, int T, int blk0, int tid,
-    int2 (&s_qs)[NC][4][32], float (&s_da)[NC][32]) {
+__device__ __forceinline__ void sm61_stage_act32_i2(const Q81Block* __restrict__ X, int nb32, int T, int blk0, int tid, int2 (&s_qs)[NC][4][32], float (&s_da)[NC][32]) {
     for (int idx = tid; idx < NC * 32; idx += NTHREADS) {
         const int j = idx >> 5, l = idx & 31, gblk = blk0 + l;
         const bool v = (j < T && gblk < nb32);
@@ -42,9 +31,7 @@ __device__ __forceinline__ void sm61_stage_act32_i2(
     }
 }
 template <int NC, int NBLK, int NTHREADS>
-__device__ __forceinline__ void sm61_stage_act_i32(
-    const Q81Block* __restrict__ X, int nb32, int T, int blk0, int tid,
-    int (&s_qs)[NC][8][NBLK], float (&s_da)[NC][NBLK]) {
+__device__ __forceinline__ void sm61_stage_act_i32(const Q81Block* __restrict__ X, int nb32, int T, int blk0, int tid, int (&s_qs)[NC][8][NBLK], float (&s_da)[NC][NBLK]) {
     for (int idx = tid; idx < NC * NBLK; idx += NTHREADS) {
         const int j = idx >> ((NBLK == 32) ? 5 : 4), l = idx & (NBLK - 1), gblk = blk0 + l;
         const bool v = (j < T && gblk < nb32);
@@ -54,29 +41,20 @@ __device__ __forceinline__ void sm61_stage_act_i32(
         for (int k = 0; k < 8; ++k) s_qs[j][k][l] = v ? __ldg(q32 + k) : 0;
     }
 }
-
 template <int NC, int R>
-__device__ __forceinline__ void sm61_acc_8(
-    const int2 (&s_qs)[NC][4][32], const float (&s_da)[NC][32], int lane,
-    const int (&w)[R][8], const float (&db)[R], float (&acc)[R][NC]) {
+__device__ __forceinline__ void sm61_acc_8(const int2 (&s_qs)[NC][4][32], const float (&s_da)[NC][32], int lane, const int (&w)[R][8], const float (&db)[R], float (&acc)[R][NC]) {
     #pragma unroll
     for (int j = 0; j < NC; ++j) {
-        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane];
-        const float da = s_da[j][lane];
+        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane]; const float da = s_da[j][lane];
         for (int r = 0; r < R; ++r)
             acc[r][j] = fmaf(q81_i32_to_f32(sm61_dp4a_8(w[r], a01, a23, a45, a67)), db[r] * da, acc[r][j]);
     }
 }
-
 template <int NC, int R>
-__device__ __forceinline__ void sm61_acc_2x4(
-    const int2 (&s_qs)[NC][4][32], const float (&s_da)[NC][32], int lane,
-    const int (&w)[R][8], const float (&d4)[R], const float (&sc0)[R], const float (&sc1)[R],
-    float (&acc)[R][NC]) {
+__device__ __forceinline__ void sm61_acc_2x4(const int2 (&s_qs)[NC][4][32], const float (&s_da)[NC][32], int lane, const int (&w)[R][8], const float (&d4)[R], const float (&sc0)[R], const float (&sc1)[R], float (&acc)[R][NC]) {
     #pragma unroll
     for (int j = 0; j < NC; ++j) {
-        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane];
-        const float da = s_da[j][lane];
+        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane]; const float da = s_da[j][lane];
         for (int r = 0; r < R; ++r) {
             const int i0 = sm61_dp4a_4(w[r], a01, a23), i1 = sm61_dp4a_4(w[r] + 4, a45, a67);
             acc[r][j] = fmaf(d4[r] * da, fmaf(q81_i32_to_f32(i0), sc0[r], q81_i32_to_f32(i1) * sc1[r]), acc[r][j]);
@@ -84,7 +62,6 @@ __device__ __forceinline__ void sm61_acc_2x4(
     }
 }
 #endif
-
 template <NcQuantType QT, int NC, int R, int WPB = 8>
 __global__ void __launch_bounds__(WPB * 32, 2)
 k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __restrict__ X,
@@ -122,10 +99,8 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(82u) * (ok ? sb : 0);
                     d4[r] = sm61_shfl_f16(p, ok && ib32 == 0, grp0) * 0.25f;
                     if (ok) {
-                        const uint32_t qr = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 4u);
-                        const uint32_t sr = pdl::ld_cs_u32_a2(p + 34u + static_cast<size_t>(ib32) * 4u);
-                        const uint32_t qhr = pdl::ld_cs_u8(p + 66u + static_cast<size_t>(ib32));
-                        const uint8_t scb = pdl::ld_cs_u8(p + 74u + static_cast<size_t>(ib32));
+                        const uint32_t qr = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 4u), sr = pdl::ld_cs_u32_a2(p + 34u + static_cast<size_t>(ib32) * 4u);
+                        const uint32_t qhr = pdl::ld_cs_u8(p + 66u + static_cast<size_t>(ib32)); const uint8_t scb = pdl::ld_cs_u8(p + 74u + static_cast<size_t>(ib32));
                         sc0[r] = 0.5f + static_cast<float>(scb & 0xFu); sc1[r] = 0.5f + static_cast<float>(scb >> 4);
                         for (int l = 0; l < 4; ++l) {
                             const uint2 gv = s_iq.grid[((qr >> (8 * l)) & 0xFFu) | (((qhr >> (2 * l)) & 3u) << 8)];
@@ -141,8 +116,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(74u) * (ok ? sb : 0);
                     d4[r] = sm61_shfl_f16(p, ok && ib32 == 0, grp0) * 0.25f;
                     if (ok) {
-                        const uint32_t q01 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u);
-                        const uint32_t q23 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u);
+                        const uint32_t q01 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u), q23 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u);
                         const uint8_t scb = pdl::ld_cs_u8(p + 66u + static_cast<size_t>(ib32));
                         sc0[r] = 0.5f + static_cast<float>(scb & 0xFu); sc1[r] = 0.5f + static_cast<float>(scb >> 4);
                         for (int l = 0; l < 4; ++l) {
@@ -159,8 +133,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(66u) * (ok ? sb : 0);
                     const float dr = sm61_shfl_f16(p, ok && ib32 == 0, grp0);
                     if (ok) {
-                        const uint32_t aux0 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u);
-                        const uint32_t aux1 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u);
+                        const uint32_t aux0 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u), aux1 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u);
                         db[r] = dr * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
                         for (int l = 0; l < 4; ++l) {
                             const uint32_t idx = (aux0 >> (8 * l)) & 0xFFu;
@@ -176,9 +149,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(98u) * (ok ? sb : 0);
                     const float dr = sm61_shfl_f16(p, ok && ib32 == 0, grp0);
                     if (ok) {
-                        const uint32_t q03 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u);
-                        const uint32_t q47 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u);
-                        const uint32_t aux1 = pdl::ld_cs_u32_a2(p + 66u + static_cast<size_t>(ib32) * 4u);
+                        const uint32_t q03 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u), q47 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u), aux1 = pdl::ld_cs_u32_a2(p + 66u + static_cast<size_t>(ib32) * 4u);
                         db[r] = dr * (0.5f + static_cast<float>(aux1 >> 28)) * 0.5f;
                         for (int l = 0; l < 4; ++l) {
                             const uint32_t qp = (l < 2) ? (q03 >> (16 * l)) : (q47 >> (16 * (l - 2)));
@@ -194,11 +165,8 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(110u) * (ok ? sb : 0);
                     const float dr = sm61_shfl_f16(p, ok && ib32 == 0, grp0);
                     if (ok) {
-                        const uint32_t q03 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u);
-                        const uint32_t q47 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u);
-                        const uint8_t qhr = pdl::ld_cs_u8(p + 66u + static_cast<size_t>(ib32));
-                        const uint32_t sr = pdl::ld_cs_u32_a2(p + 74u + static_cast<size_t>(ib32) * 4u);
-                        const uint8_t scb = pdl::ld_cs_u8(p + 106u + static_cast<size_t>(ib32 >> 1));
+                        const uint32_t q03 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 8u), q47 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(ib32) * 8u), sr = pdl::ld_cs_u32_a2(p + 74u + static_cast<size_t>(ib32) * 4u);
+                        const uint8_t qhr = pdl::ld_cs_u8(p + 66u + static_cast<size_t>(ib32)), scb = pdl::ld_cs_u8(p + 106u + static_cast<size_t>(ib32 >> 1));
                         db[r] = dr * static_cast<float>(1u + 2u * ((ib32 & 1) ? (scb >> 4) : (scb & 0xFu)));
                         for (int l = 0; l < 4; ++l) {
                             const uint32_t qp = (l < 2) ? (q03 >> (16 * l)) : (q47 >> (16 * (l - 2)));
@@ -215,8 +183,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(50u) * (ok ? sb : 0);
                     const float dr = sm61_shfl_f16(p, ok && ib32 == 0, grp0);
                     if (ok) {
-                        const uint32_t qr = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 4u);
-                        const uint16_t qhv = pdl::ld_cs_u16(p + 34u + static_cast<size_t>(ib32) * 2u);
+                        const uint32_t qr = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(ib32) * 4u); const uint16_t qhv = pdl::ld_cs_u16(p + 34u + static_cast<size_t>(ib32) * 2u);
                         dl[r] = dr * static_cast<float>(2 * static_cast<int>((qhv >> 12) & 7u) + 1);
                         delta[r] = (qhv & 0x8000u) ? -0.125f : 0.125f;
                         for (int l = 0; l < 4; ++l) {
@@ -228,8 +195,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                 if (ok) {
                     #pragma unroll
                     for (int j = 0; j < NC; ++j) {
-                        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane];
-                        const float da = s_da[j][lane];
+                        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane]; const float da = s_da[j][lane];
                         const float sa_f = q81_i32_to_f32(sm61_sum_i2(a01) + sm61_sum_i2(a23) + sm61_sum_i2(a45) + sm61_sum_i2(a67));
                         for (int r = 0; r < R; ++r)
                             acc[r][j] = fmaf(dl[r] * da, fmaf(delta[r], sa_f, q81_i32_to_f32(sm61_dp4a_8(w[r], a01, a23, a45, a67))), acc[r][j]);
@@ -250,8 +216,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                         const uint32_t sh = (ib32 & 1) ? 6u : 0u;
                         dl0[r] = dr * static_cast<float>(2 * static_cast<int>((sw >> sh) & 7u) + 1);
                         dl1[r] = dr * static_cast<float>(2 * static_cast<int>((sw >> (sh + 3u)) & 7u) + 1);
-                        const uint32_t qr = pdl::ld_cs_u32(p + static_cast<size_t>(ib32) * 4u);
-                        const uint16_t qh2 = pdl::ld_cs_u16(p + 32u + static_cast<size_t>(ib32) * 2u);
+                        const uint32_t qr = pdl::ld_cs_u32(p + static_cast<size_t>(ib32) * 4u); const uint16_t qh2 = pdl::ld_cs_u16(p + 32u + static_cast<size_t>(ib32) * 2u);
                         uint8_t dm = 0;
                         for (int l = 0; l < 4; ++l) {
                             if ((qh2 >> (4 * l + 3)) & 1u) dm |= static_cast<uint8_t>(1u << l);
@@ -264,8 +229,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                 if (ok) {
                     #pragma unroll
                     for (int j = 0; j < NC; ++j) {
-                        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane];
-                        const float da = s_da[j][lane];
+                        const int2 a01 = s_qs[j][0][lane], a23 = s_qs[j][1][lane], a45 = s_qs[j][2][lane], a67 = s_qs[j][3][lane]; const float da = s_da[j][lane];
                         const float sa0 = q81_i32_to_f32(sm61_sum_i2(a01)), sa1 = q81_i32_to_f32(sm61_sum_i2(a23));
                         const float sa2 = q81_i32_to_f32(sm61_sum_i2(a45)), sa3 = q81_i32_to_f32(sm61_sum_i2(a67));
                         for (int r = 0; r < R; ++r) {
@@ -285,8 +249,7 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                     const uint8_t* p = wr[r] + static_cast<size_t>(18u) * (ok_q20 ? b : 0);
                     dw[r] = sm61_shfl_f16(p, ok_q20 && hf == 0, bl << 1);
                     if (ok_q20) {
-                        const uint32_t r0 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(hf) * 8u);
-                        const uint32_t r1 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(hf) * 8u);
+                        const uint32_t r0 = pdl::ld_cs_u32_a2(p + 2u + static_cast<size_t>(hf) * 8u), r1 = pdl::ld_cs_u32_a2(p + 6u + static_cast<size_t>(hf) * 8u);
                         for (int k = 0; k < 4; ++k) {
                             w[r][k] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>((r0 >> (8 * k)) & 0xFFu)));
                             w[r][4 + k] = static_cast<int>(kq_unpack_q2_0_4(static_cast<uint8_t>((r1 >> (8 * k)) & 0xFFu)));
@@ -311,25 +274,21 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
             for (int r = 0; r < R; ++r) {
                 const uint8_t* p = wr[r] + static_cast<size_t>(84u) * (ok ? sb : 0);
                 const uint32_t dm_u = __shfl_sync(0xFFFFFFFFu, (ok && ib32 == 0) ? pdl::ld_cs_u32(p + 80u) : 0u, grp0);
-                d[r] = __half2float(__ushort_as_half(static_cast<uint16_t>(dm_u & 0xFFFFu)));
-                dmin[r] = __half2float(__ushort_as_half(static_cast<uint16_t>(dm_u >> 16)));
+                d[r] = __half2float(__ushort_as_half(static_cast<uint16_t>(dm_u))); dmin[r] = __half2float(__ushort_as_half(static_cast<uint16_t>(dm_u >> 16)));
                 const uint32_t sc_pair = ok ? static_cast<uint32_t>(pdl::ld_cs_u16(p + static_cast<size_t>(ib32) * 2u)) : 0u;
                 for (int s = 0; s < 4; ++s) sc_s[r][s] = __shfl_sync(0xFFFFFFFFu, sc_pair, ngrp + s);
-                qs_lo[r] = ok ? pdl::ld_cs_u32(p + 16u + static_cast<size_t>(32 * n + 4 * q4)) : 0u;
-                qs_hi[r] = ok ? pdl::ld_cs_u32(p + 32u + static_cast<size_t>(32 * n + 4 * q4)) : 0u;
+                qs_lo[r] = ok ? pdl::ld_cs_u32(p + 16u + static_cast<size_t>(32 * n + 4 * q4)) : 0u; qs_hi[r] = ok ? pdl::ld_cs_u32(p + 32u + static_cast<size_t>(32 * n + 4 * q4)) : 0u;
             }
             if (ok) {
                 for (int s = 0; s < 4; ++s) {
-                    const int lblk = (sbl << 3) + 4 * n + s;
-                    const uint32_t sh = static_cast<uint32_t>(2 * s);
+                    const int lblk = (sbl << 3) + 4 * n + s; const uint32_t sh = static_cast<uint32_t>(2 * s);
                     #pragma unroll
                     for (int j = 0; j < NC; ++j) {
                         const float da = s_da[j][lblk];
                         const int a_lo = s_qs[j][q4][lblk], a_hi = s_qs[j][4 + q4][lblk];
                         const int sa_lo = GLIMMER_DP4A(0x01010101, a_lo, 0), sa_hi = GLIMMER_DP4A(0x01010101, a_hi, 0);
                         for (int r = 0; r < R; ++r) {
-                            const int i_lo = GLIMMER_DP4A(static_cast<int>((qs_lo[r] >> sh) & 0x03030303u), a_lo, 0);
-                            const int i_hi = GLIMMER_DP4A(static_cast<int>((qs_hi[r] >> sh) & 0x03030303u), a_hi, 0);
+                            const int i_lo = GLIMMER_DP4A(static_cast<int>((qs_lo[r] >> sh) & 0x03030303u), a_lo, 0), i_hi = GLIMMER_DP4A(static_cast<int>((qs_hi[r] >> sh) & 0x03030303u), a_hi, 0);
                             const uint32_t scp = sc_s[r][s];
                             const float term = d[r] * q81_i32_to_f32(static_cast<int>(scp & 0xFu) * i_lo + static_cast<int>((scp >> 8) & 0xFu) * i_hi) -
                                                dmin[r] * q81_i32_to_f32(static_cast<int>((scp >> 4) & 0xFu) * sa_lo + static_cast<int>((scp >> 12) & 0xFu) * sa_hi);
@@ -364,15 +323,10 @@ k_glimmer_gemv_q8_1_smem_sm61(const uint8_t* __restrict__ W, const Q81Block* __r
                 }
                 const int lblk0 = 8 * h + 4 * n;
                 #pragma unroll
-                for (int j = 0; j < NC; ++j) {
-                    for (int r = 0; r < R; ++r) {
-                        float a = acc[r][j];
+                for (int j = 0; j < NC; ++j)
+                    for (int r = 0; r < R; ++r)
                         for (int k = 0; k < 4; ++k)
-                            a = fmaf(q81_i32_to_f32(sc[r][k] * GLIMMER_DP4A(qv[r][k], s_qs[j][up][lblk0 + k], 0)),
-                                     d[r] * s_da[j][lblk0 + k], a);
-                        acc[r][j] = a;
-                    }
-                }
+                            acc[r][j] = fmaf(q81_i32_to_f32(sc[r][k] * GLIMMER_DP4A(qv[r][k], s_qs[j][up][lblk0 + k], 0)), d[r] * s_da[j][lblk0 + k], acc[r][j]);
             }
             __syncthreads();
         }

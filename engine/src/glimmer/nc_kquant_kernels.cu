@@ -3716,12 +3716,24 @@ void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
 
 #include "glimmer_sm61_wide.cuh"
 
+static bool sm61_wide_binary_loaded() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static int8_t cache[64] = {};
+    if (cache[dev] != 0) return cache[dev] > 0;
+    cudaFuncAttributes attr{};
+    const bool ok = (cudaFuncGetAttributes(&attr, k_glimmer_gemv_q8_1_smem_sm61<NcQuantType::IQ2_S, 8, 2, 8>) == cudaSuccess &&
+                     attr.binaryVersion == 61 && attr.sharedSizeBytes > 0);
+    cache[dev] = ok ? 1 : -1;
+    return ok;
+}
+
 template <NcQuantType QT>
 bool launch_glimmer_gemv_q8_1_sm61_wide_t(const uint8_t* W, const Q81Block* X, float* Y,
                                           int T, int N, int K, int max_nc, cudaStream_t stream) {
     if constexpr (!sm61_smem_wide_supported<QT>()) return false;
     else {
-        if (N <= 512 || (K & 255) != 0) return false;
+        if (N <= 512 || (K & 255) != 0 || !sm61_wide_binary_loaded()) return false;
         const int nb32 = K >> 5;
         const unsigned grid = static_cast<unsigned>((N + 15) / 16);
         for (int t0 = 0, tc = 0; t0 < T; t0 += tc) {
@@ -6023,6 +6035,15 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
     const auto* x = static_cast<const strata::glimmer::tc16::Q81Block*>(X_q8_1);
     GLIMMER_Q81_DISPATCH(qt, strata::nemochonk::detail::launch_glimmer_gemv_q8_1_t<kQT, false>(w, x, Y_f32, T, N, K, stream));
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool glimmer_sm61_wide_supports(int qtype, int K, int N) {
+    if (K <= 0 || N <= 512 || (K & 255) != 0) return false;
+    NcQuantType qt = NcQuantType::UNKNOWN;
+    if (!nc_qtype_from_gguf(static_cast<uint32_t>(qtype), qt)) return false;
+    bool sup = false;
+    GLIMMER_Q81_DISPATCH(qt, sup = strata::nemochonk::detail::sm61_smem_wide_supported<kQT>());
+    return sup && strata::nemochonk::detail::sm61_wide_binary_loaded();
 }
 
 bool glimmer_gemv_q8_1_sm61_wide(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
