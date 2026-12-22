@@ -3136,9 +3136,14 @@ struct GlimmerEngine::Impl {
             }
             if (w.sm_major < 7 || (w.sm_major == 7 && w.sm_minor < 5)) {
                 if (mat.d_repack != nullptr && mat.repack_mode >= 0 &&
-                    r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream)) {
+                    r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream, 4)) {
                     return;
                 }
+            }
+            if (w.sm_major == 6 && w.sm_minor == 1 && T >= 2 &&
+                glimmer_gemv_q8_1_sm61_wide(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, 4, w.stream)) {
+                maybe_apply_nvfp4_scale(w, mat, y_f32, T);
+                return;
             }
             if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
                 throw std::runtime_error("glimmer_gemv_q8_1 failed for qtype=" + std::to_string(qt) +
@@ -3216,8 +3221,15 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             }
+            const bool is_sm61 = (w.sm_major == 6 && w.sm_minor == 1);
             if (mat.d_repack != nullptr && mat.repack_mode >= 0 &&
-                r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream)) {
+                r4::launch_r4_dp4a(mat.repack_mode, mat.d_repack, w.q8_1, y_f32, K, N, T, w.stream,
+                                   is_sm61 ? 8 : 4)) {
+                return;
+            }
+            if (is_sm61 && T >= 4 &&
+                glimmer_gemv_q8_1_sm61_wide(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, 8, w.stream)) {
+                maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                 return;
             }
             if (!glimmer_gemv_q8_1(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
@@ -3440,8 +3452,9 @@ struct GlimmerEngine::Impl {
             prof_op_cat = -1;
             return;
         }
+        const bool is_sm61_ffn = (w.sm_major == 6 && w.sm_minor == 1);
         const bool can_fused_swiglu_gemv =
-            (T >= 1 && T <= 3 &&
+            (T >= 1 && T <= (is_sm61_ffn ? 1 : 3) &&
              !lw.wffn_gate.nvfp4_prepacked && !lw.wffn_up.nvfp4_prepacked &&
              !lw.wffn_down.nvfp4_prepacked &&
              !is_float_qtype(lw.wffn_gate.qtype) && !is_float_qtype(lw.wffn_up.qtype) &&

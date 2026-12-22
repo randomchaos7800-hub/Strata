@@ -964,11 +964,10 @@ __global__ void __launch_bounds__(256) k_r4_dp4a_gemv(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + warp;
-    if (row >= n_out) return;
-
+    const bool valid_row = (row < n_out);
     const int chunks = n_in >> 8;
     const int nb32 = n_in >> 5;
-    const RepackR4Block* row_ptr = weights + static_cast<size_t>(row) * chunks;
+    const RepackR4Block* row_ptr = weights + static_cast<size_t>(valid_row ? row : 0) * chunks;
     const int b = lane >> 2;   // subblock 0..7
     const int j = lane & 3;    // word 0..3 within subblock
     constexpr bool IS_16 = (MODE == R4_IQ2_16 || MODE == R4_IQ1_16);
@@ -977,6 +976,63 @@ __global__ void __launch_bounds__(256) k_r4_dp4a_gemv(
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    if constexpr (MAX_T >= 4) {
+        // 8 warps share one cooperative SMEM tile of 8 Q81Blocks x MAX_T tokens (4.6 KiB @ MAX_T=16)
+        __shared__ uint32_t s_xlo[MAX_T][32];
+        __shared__ uint32_t s_xhi[MAX_T][32];
+        __shared__ float    s_dx[MAX_T][8];
+        for (int c = 0; c < chunks; ++c) {
+            const int blk0 = c * 8;
+            for (int idx = tid; idx < MAX_T * 32; idx += 256) {
+                const int t = idx >> 5;
+                const int l = idx & 31;
+                const int sb = l >> 2;
+                const int wj = l & 3;
+                if (t < T) {
+                    const Q81Block& xb = xq[static_cast<size_t>(t) * nb32 + blk0 + sb];
+                    s_xlo[t][l] = __ldg(reinterpret_cast<const uint32_t*>(xb.qs + wj * 4));
+                    s_xhi[t][l] = __ldg(reinterpret_cast<const uint32_t*>(xb.qs + 16 + wj * 4));
+                    if (wj == 0) s_dx[t][sb] = __low2float(__ldg(&xb.ds));
+                } else {
+                    s_xlo[t][l] = 0u;
+                    s_xhi[t][l] = 0u;
+                    if (wj == 0) s_dx[t][sb] = 0.0f;
+                }
+            }
+            __syncthreads();
+            if (valid_row) {
+                const RepackR4Block& blk = row_ptr[c];
+                const float d_sup = __ldg(&blk.d_super);
+                const uint8_t scb = __ldg(&blk.sc[b]);
+                const uint32_t raw = __ldg(reinterpret_cast<const uint32_t*>(blk.qs + b * 16 + j * 4));
+                const uint32_t w_lo = decode_r4_nib4<MODE>(raw);
+                const uint32_t w_hi = decode_r4_nib4<MODE>(raw >> 16);
+                if constexpr (!IS_16) {
+                    const float ds = d_sup * static_cast<float>(static_cast<int>(scb));
+#pragma unroll
+                    for (int t = 0; t < MAX_T; ++t) {
+                        int dp = tc16_dp4a(static_cast<int>(w_lo), static_cast<int>(s_xlo[t][lane]), 0);
+                        dp = tc16_dp4a(static_cast<int>(w_hi), static_cast<int>(s_xhi[t][lane]), dp);
+                        acc[t] = fmaf(ds * s_dx[t][b], static_cast<float>(dp), acc[t]);
+                    }
+                } else {
+                    const int s_lo = 1 + 2 * static_cast<int>(scb & 0x0Fu);
+                    const int s_hi = 1 + 2 * static_cast<int>(scb >> 4);
+#pragma unroll
+                    for (int t = 0; t < MAX_T; ++t) {
+                        const int d0 = tc16_dp4a(static_cast<int>(w_lo), static_cast<int>(s_xlo[t][lane]), 0);
+                        const int d1 = tc16_dp4a(static_cast<int>(w_hi), static_cast<int>(s_xhi[t][lane]), 0);
+                        acc[t] = fmaf(d_sup * s_dx[t][b], static_cast<float>(s_lo * d0 + s_hi * d1), acc[t]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else
+#endif
+    {
+    if (!valid_row) return;
     for (int c = 0; c < chunks; ++c) {
         const RepackR4Block& blk = row_ptr[c];
         const float d_sup = __ldg(&blk.d_super);
@@ -1016,6 +1072,8 @@ __global__ void __launch_bounds__(256) k_r4_dp4a_gemv(
             }
         }
     }
+    }
+    if (!valid_row) return;
 
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
@@ -1253,7 +1311,7 @@ inline bool launch_r4_ffn_gu_swiglu_q8_1(int mode, const void* wg, const void* w
 }
 
 inline bool launch_r4_dp4a(int mode, const void* weights, const void* x_q8_1, float* y,
-                           int K, int N, int T, cudaStream_t s) {
+                           int K, int N, int T, cudaStream_t s, int max_tile_t = 4) {
     if (mode < 0 || mode > 5 || !weights || !x_q8_1 || !y) return false;
     if (K <= 0 || N <= 0 || (K & 255) != 0 || T <= 0 || T > 16) return false;
     const auto* wp = static_cast<const RepackR4Block*>(weights);
@@ -1261,10 +1319,16 @@ inline bool launch_r4_dp4a(int mode, const void* weights, const void* x_q8_1, fl
     const unsigned grid = static_cast<unsigned>((N + 7) / 8);
     const int nb32 = K >> 5;
 
-    // Tile T > 4 in chunks of 4 tokens so max register count stays tiny (0 stack/local spills on sm_61/sm_70!)
+    // On sm_61 wide verify, decode weights once across 8 tokens when max_tile_t >= 8.
 #define R4_LAUNCH_DP4A(M) do { \
     if (T == 1) { \
         detail::k_r4_dp4a_gemv<M, 1><<<grid, 256, 0, s>>>(wp, xp, y, K, N, 1); \
+    } else if (max_tile_t >= 8 && T > 4) { \
+        for (int t0 = 0; t0 < T; t0 += 8) { \
+            const int tc = (T - t0 < 8) ? (T - t0) : 8; \
+            detail::k_r4_dp4a_gemv<M, 8><<<grid, 256, 0, s>>>( \
+                wp, xp + static_cast<size_t>(t0) * nb32, y + static_cast<size_t>(t0) * N, K, N, tc); \
+        } \
     } else { \
         for (int t0 = 0; t0 < T; t0 += 4) { \
             const int tc = (T - t0 < 4) ? (T - t0) : 4; \
