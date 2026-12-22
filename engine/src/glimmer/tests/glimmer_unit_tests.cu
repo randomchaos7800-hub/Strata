@@ -4046,6 +4046,77 @@ static void test_image_placeholder_policy() {
     std::printf("[PASS] test_image_placeholder_policy\n");
 }
 
+static void test_sm61_iq2_t1_parity(const cudaDeviceProp& prop) {
+    // 1. Exhaustive host check of sm61_apply_nm_nonzero vs bytewise apply_sign_nib4 across all 5 IQ2/IQ3 grids.
+    //    Fails loudly if any future codebook ever introduces a zero byte.
+    auto check_u32_grid = [](const char* name, uint32_t g) {
+        for (uint32_t nib = 0; nib < 16u; ++nib) {
+            const uint32_t nm = (((nib * 0x00204081u) & 0x01010101u) * 0xFFu);
+            const uint32_t fast = (g ^ nm) + (nm & 0x01010101u);
+            uint32_t ref = 0u;
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t ub = static_cast<uint8_t>((g >> (8 * b)) & 0xFFu);
+                CHECK_TRUE(ub != 0u, std::string("zero byte in ") + name + " breaks sm61_apply_nm_nonzero");
+                const uint8_t sb = (nib & (1u << b)) ? static_cast<uint8_t>(-static_cast<int8_t>(ub)) : ub;
+                ref |= static_cast<uint32_t>(sb) << (8 * b);
+            }
+            CHECK_EQ(fast, ref, std::string("sm61_apply_nm_nonzero mismatch in ") + name);
+        }
+    };
+    auto check_u64_arr = [&](const char* name, const uint64_t* arr, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            check_u32_grid(name, static_cast<uint32_t>(arr[i] & 0xFFFFFFFFull));
+            check_u32_grid(name, static_cast<uint32_t>(arr[i] >> 32));
+        }
+    };
+    check_u64_arr("iq2xxs_grid", strata::nemochonk::iq::iq2xxs_grid, 256);
+    check_u64_arr("iq2xs_grid",  strata::nemochonk::iq::iq2xs_grid,  512);
+    check_u64_arr("iq2s_grid",   strata::nemochonk::iq::iq2s_grid,  1024);
+    for (size_t i = 0; i < 256; ++i) check_u32_grid("iq3xxs_grid", strata::nemochonk::iq::iq3xxs_grid[i]);
+    for (size_t i = 0; i < 512; ++i) check_u32_grid("iq3s_grid",   strata::nemochonk::iq::iq3s_grid[i]);
+
+    // 2. GPU sm_61 path check (explicit SKIP on non-sm_61 so we never claim sm_61 executed on other archs).
+    if (!(prop.major == 6 && prop.minor == 1)) {
+        std::printf("[SKIP] test_sm61_iq2_t1_parity (5 IQ2/IQ3 grid invariants verified on host; sm_61 GPU path skipped on sm_%d%d)\n",
+                    prop.major, prop.minor);
+        return;
+    }
+    SplitMix64 rng(0x5A6102A1ULL);
+    const int kQuants[] = {22, 17, 16, 18, 21}; // IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ3_S
+    // Include K=1280 (5 superblocks -> partial final 4-SB group) + odd N=1031 alongside 1024/2048.
+    const std::pair<int, int> kShapes[] = {{1024, 1040}, {1280, 1031}, {2048, 1031}};
+    for (auto [K, N] : kShapes) {
+        std::vector<float> h_x(static_cast<size_t>(K));
+        for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+        DeviceBuf<float> d_x(h_x.size());
+        d_x.upload(h_x);
+        DeviceBuf<kern::Q81BlockRaw> d_q8(static_cast<size_t>(K / 32));
+        glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, 1, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto h_xq = cpu_dequant_q8_1_mat(d_q8.download(), 1, K);
+        DeviceBuf<float> d_y(static_cast<size_t>(N));
+
+        for (int qt : kQuants) {
+            const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+            const auto w_f32 = cpu_dequant_mat_all(qt, w_raw, N, K);
+            DeviceBuf<uint8_t> d_w(w_raw.size());
+            d_w.upload(w_raw);
+            d_y.poison_nan();
+            CHECK_TRUE(glimmer_gemv_q8_1(qt, d_w.ptr, d_q8.ptr, d_y.ptr, K, N, 1, nullptr),
+                       "sm61_iq2_t1 glimmer_gemv_q8_1 failed qt=" + std::to_string(qt));
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto y_gpu = d_y.download();
+            check_all_finite(y_gpu, "sm61_iq2_t1");
+            check_matmul_parity_rel(w_f32, h_xq, y_gpu, 1, N, K, 1e-2, 1e-4,
+                                    "sm61_iq2_t1 " + std::string(qtype_name(qt)) +
+                                    " K=" + std::to_string(K) + " N=" + std::to_string(N));
+        }
+    }
+    std::printf("[PASS] test_sm61_iq2_t1_parity (sm_61 GPU K=1024/1280/2048 odd-N + exhaustive 5-grid sign check)\n");
+}
+
 static void test_vision_cuda_parity() {
     SplitMix64 rng(0xB16F00DULL);
     // 1. bf16_gemm_tiled parity + x_staged reuse.
@@ -4143,6 +4214,7 @@ int main() {
         test_image_placeholder_policy();
         test_vision_cuda_parity();
         test_dp4a_t16_and_pp_parity(prop);
+        test_sm61_iq2_t1_parity(prop);
         test_kv_flash_fp32_prefill_causal_isolation(prop);
         test_swa_causal_leak_and_wraparound(tmp);
         test_prefix_eviction_and_loader(tmp);
