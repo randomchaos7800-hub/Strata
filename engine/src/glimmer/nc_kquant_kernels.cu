@@ -1413,13 +1413,64 @@ struct IqSmemLayout {
 template <> struct IqSmemLayout<NcQuantType::IQ2_XXS> {
     alignas(16) uint32_t lo[256];
     alignas(16) uint32_t hi[256];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    alignas(16) uint2 sign_xs[128];
+#endif
 };
 template <> struct IqSmemLayout<NcQuantType::IQ3_XXS> {
     alignas(16) uint32_t g[256];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    alignas(16) uint2 sign_xs[128];
+#endif
 };
 template <> struct IqSmemLayout<NcQuantType::IQ3_S> {
     alignas(16) uint32_t g[512];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    alignas(16) uint2 sign8[256];
+#endif
 };
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+template <> struct IqSmemLayout<NcQuantType::IQ2_XS> {
+    alignas(16) uint2 grid[512];
+    alignas(16) uint2 sign_xs[128];
+};
+template <> struct IqSmemLayout<NcQuantType::IQ2_S> {
+    alignas(16) uint2 grid[1024];
+    alignas(16) uint2 sign8[256];
+};
+
+// Exact zero-XMAD, zero-VSUB4 sign application for IQ2/IQ3 grids: every grid byte is in [1..62]
+// (never 0), so (g ^ nm) + (nm & 0x01010101u) has zero inter-byte carry and matches __vsub4(g ^ nm, nm) bit-for-bit.
+__device__ __forceinline__ int sm61_apply_nm_nonzero(uint32_t g, uint32_t nm) {
+    return static_cast<int>((g ^ nm) + (nm & 0x01010101u));
+}
+
+__device__ __forceinline__ void sm61_init_sign8(uint2 (&sign8)[256], int tid, int nthreads) {
+    for (int s = tid; s < 256; s += nthreads) {
+        const uint32_t su = static_cast<uint32_t>(s);
+        const uint32_t m0 = (((su & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+        const uint32_t m1 = (((su >> 4) * 0x00204081u) & 0x01010101u) * 0xFFu;
+        sign8[s] = make_uint2(m0, m1);
+    }
+}
+
+__device__ __forceinline__ void sm61_init_sign_xs(uint2 (&sign_xs)[128], int tid, int nthreads) {
+    for (int k = tid; k < 128; k += nthreads) {
+        const uint32_t sg = kq_ksigns_iq2xs(static_cast<uint32_t>(k));
+        const uint32_t m0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+        const uint32_t m1 = (((sg >> 4) * 0x00204081u) & 0x01010101u) * 0xFFu;
+        sign_xs[k] = make_uint2(m0, m1);
+    }
+}
+
+template <int N_U64>
+__device__ __forceinline__ void sm61_stage_grid_u2(uint2 (&dst)[N_U64], const uint64_t* src, int tid, int nthreads) {
+    const uint2* s2 = reinterpret_cast<const uint2*>(src);
+    for (int i = tid; i < N_U64; i += nthreads) {
+        dst[i] = __ldg(s2 + i);
+    }
+}
+#endif
 
 template <size_t N_U64>
 __device__ __forceinline__ void iq_stage_u64_split(
@@ -1450,18 +1501,35 @@ template <NcQuantType QT>
 __device__ __forceinline__ void iq_stage_smem(IqSmemLayout<QT>& sm, int tid, int nthreads) {
     if constexpr (QT == NcQuantType::IQ2_XXS) {
         iq_stage_u64_split<256>(sm.lo, sm.hi, iq::c_iq2xxs_grid, tid, nthreads);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        sm61_init_sign_xs(sm.sign_xs, tid, nthreads);
+#endif
         __syncthreads();
     } else if constexpr (QT == NcQuantType::IQ3_XXS) {
-        for (int i = tid; i < 256; i += nthreads) {
-            sm.g[i] = __ldg(&iq::c_iq3xxs_grid[i]);
-        }
+        for (int i = tid; i < 256; i += nthreads) sm.g[i] = __ldg(&iq::c_iq3xxs_grid[i]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        sm61_init_sign_xs(sm.sign_xs, tid, nthreads);
+#endif
         __syncthreads();
     } else if constexpr (QT == NcQuantType::IQ3_S) {
-        for (int i = tid; i < 512; i += nthreads) {
-            sm.g[i] = __ldg(&iq::c_iq3s_grid[i]);
-        }
+        for (int i = tid; i < 512; i += nthreads) sm.g[i] = __ldg(&iq::c_iq3s_grid[i]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+        sm61_init_sign8(sm.sign8, tid, nthreads);
+#endif
         __syncthreads();
-    } else {
+    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    else if constexpr (QT == NcQuantType::IQ2_XS) {
+        sm61_stage_grid_u2<512>(sm.grid, iq::c_iq2xs_grid, tid, nthreads);
+        sm61_init_sign_xs(sm.sign_xs, tid, nthreads);
+        __syncthreads();
+    } else if constexpr (QT == NcQuantType::IQ2_S) {
+        sm61_stage_grid_u2<1024>(sm.grid, iq::c_iq2s_grid, tid, nthreads);
+        sm61_init_sign8(sm.sign8, tid, nthreads);
+        __syncthreads();
+    }
+#endif
+    else {
         (void)sm; (void)tid; (void)nthreads;
     }
 }
@@ -1987,9 +2055,15 @@ __device__ __forceinline__ void q81_dot_iq2xxs(const uint8_t* const (&wr)[R], in
                     #pragma unroll
                     for (int l = 0; l < 4; ++l) {
                         const uint32_t idx = (a0 >> (8 * l)) & 0xFFu;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+                        const uint2 nm = sm.sign_xs[(a1 >> (7 * l)) & 127u];
+                        isum = GLIMMER_DP4A(sm61_apply_nm_nonzero(sm.lo[idx], nm.x), a[2 * l], isum);
+                        isum = GLIMMER_DP4A(sm61_apply_nm_nonzero(sm.hi[idx], nm.y), a[2 * l + 1], isum);
+#else
                         const uint32_t sg = kq_ksigns_iq2xs((a1 >> (7 * l)) & 127u);
                         isum = GLIMMER_DP4A(iq_pack4_signed(sm.lo[idx], sg & 0xFu), a[2 * l], isum);
                         isum = GLIMMER_DP4A(iq_pack4_signed(sm.hi[idx], sg >> 4), a[2 * l + 1], isum);
+#endif
                     }
                     const float db = d[r] * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
                     acc[r][0] = fmaf(q81_i32_to_f32(isum), db * da, acc[r][0]);
@@ -2039,6 +2113,12 @@ __device__ __forceinline__ void q81_dot_iq2xs(const uint8_t* const (&wr)[R], int
     const int sbl = lane >> 3;
     const int ib32 = lane & 7;
     const int grp0 = sbl << 3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    const uint8_t* row_p[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) row_p[r] = wr[r] + (size_t)74u * (size_t)(k_start * 4 + sbl);
+    const size_t step_b = (size_t)74u * (size_t)(k_step * 4);
+#endif
     #pragma unroll 1
     for (int sb0 = 0; sb0 < nsb; sb0 += k_step * 4) {
         const int sb = sb0 + k_start * 4 + sbl;
@@ -2048,7 +2128,12 @@ __device__ __forceinline__ void q81_dot_iq2xs(const uint8_t* const (&wr)[R], int
         float d[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+            const uint8_t* p = ok ? row_p[r] : wr[r];
+            row_p[r] += step_b;
+#else
             const uint8_t* p = wr[r] + (size_t)74u * (ok ? sb : 0);
+#endif
             const float d_src = (ok && ib32 == 0) ? pdl::ld_cs_f16_f32(p) : 0.0f;
             d[r] = __shfl_sync(0xFFFFFFFFu, d_src, grp0);
             if (ok) {
@@ -2073,10 +2158,24 @@ __device__ __forceinline__ void q81_dot_iq2xs(const uint8_t* const (&wr)[R], int
                     for (int l = 0; l < 4; ++l) {
                         const uint32_t q16 = ((l < 2) ? (q01[r] >> (16 * l)) : (q23[r] >> (16 * (l - 2)))) & 0xFFFFu;
                         const uint32_t idx = q16 & 511u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+                        int w_lo, w_hi;
+                        if constexpr (USE_SMEM) {
+                            const uint2 gv = sm->grid[idx], nm = sm->sign_xs[q16 >> 9];
+                            w_lo = sm61_apply_nm_nonzero(gv.x, nm.x);
+                            w_hi = sm61_apply_nm_nonzero(gv.y, nm.y);
+                        } else {
+                            const uint32_t sg = kq_ksigns_iq2xs(q16 >> 9);
+                            const uint2 gv = __ldg(reinterpret_cast<const uint2*>(&iq::c_iq2xs_grid[idx]));
+                            w_lo = iq_pack4_signed(gv.x, sg & 0xFu);
+                            w_hi = iq_pack4_signed(gv.y, sg >> 4);
+                        }
+#else
                         const uint32_t sg = kq_ksigns_iq2xs(q16 >> 9);
                         const uint2 gv = __ldg(reinterpret_cast<const uint2*>(&iq::c_iq2xs_grid[idx]));
                         const int w_lo = iq_pack4_signed(gv.x, sg & 0xFu);
                         const int w_hi = iq_pack4_signed(gv.y, sg >> 4);
+#endif
                         if (l < 2) {
                             isum0 = GLIMMER_DP4A(w_lo, a[2 * l], isum0);
                             isum0 = GLIMMER_DP4A(w_hi, a[2 * l + 1], isum0);
@@ -2143,6 +2242,12 @@ __device__ __forceinline__ void q81_dot_iq2s(const uint8_t* const (&wr)[R], int 
     const int sbl = lane >> 3;
     const int ib32 = lane & 7;
     const int grp0 = sbl << 3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    const uint8_t* row_p[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) row_p[r] = wr[r] + (size_t)82u * (size_t)(k_start * 4 + sbl);
+    const size_t step_b = (size_t)82u * (size_t)(k_step * 4);
+#endif
     #pragma unroll 1
     for (int sb0 = 0; sb0 < nsb; sb0 += k_step * 4) {
         const int sb = sb0 + k_start * 4 + sbl;
@@ -2152,7 +2257,12 @@ __device__ __forceinline__ void q81_dot_iq2s(const uint8_t* const (&wr)[R], int 
         float d[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+            const uint8_t* p = ok ? row_p[r] : wr[r];
+            row_p[r] += step_b;
+#else
             const uint8_t* p = wr[r] + (size_t)82u * (ok ? sb : 0);
+#endif
             const float d_src = (ok && ib32 == 0) ? pdl::ld_cs_f16_f32(p) : 0.0f;
             d[r] = __shfl_sync(0xFFFFFFFFu, d_src, grp0);
             if (ok) {
@@ -2179,9 +2289,22 @@ __device__ __forceinline__ void q81_dot_iq2s(const uint8_t* const (&wr)[R], int 
                     for (int l = 0; l < 4; ++l) {
                         const uint32_t idx = ((qr >> (8 * l)) & 0xFFu) | (((qhr >> (2 * l)) & 3u) << 8);
                         const uint32_t sb8 = (sr >> (8 * l)) & 0xFFu;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+                        int w_lo, w_hi;
+                        if constexpr (USE_SMEM) {
+                            const uint2 gv = sm->grid[idx], nm = sm->sign8[sb8];
+                            w_lo = sm61_apply_nm_nonzero(gv.x, nm.x);
+                            w_hi = sm61_apply_nm_nonzero(gv.y, nm.y);
+                        } else {
+                            const uint2 gv = __ldg(reinterpret_cast<const uint2*>(&iq::c_iq2s_grid[idx]));
+                            w_lo = iq_pack4_signed(gv.x, sb8 & 0xFu);
+                            w_hi = iq_pack4_signed(gv.y, sb8 >> 4);
+                        }
+#else
                         const uint2 gv = __ldg(reinterpret_cast<const uint2*>(&iq::c_iq2s_grid[idx]));
                         const int w_lo = iq_pack4_signed(gv.x, sb8 & 0xFu);
                         const int w_hi = iq_pack4_signed(gv.y, sb8 >> 4);
+#endif
                         if (l < 2) {
                             isum0 = GLIMMER_DP4A(w_lo, a[2 * l], isum0);
                             isum0 = GLIMMER_DP4A(w_hi, a[2 * l + 1], isum0);
@@ -2280,9 +2403,15 @@ __device__ __forceinline__ void q81_dot_iq3xxs(const uint8_t* const (&wr)[R], in
                     #pragma unroll
                     for (int l = 0; l < 4; ++l) {
                         const uint32_t qp = (l < 2) ? (q03[r] >> (16 * l)) : (q47[r] >> (16 * (l - 2)));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+                        const uint2 nm = sm.sign_xs[(a1 >> (7 * l)) & 127u];
+                        isum = GLIMMER_DP4A(sm61_apply_nm_nonzero(sm.g[qp & 0xFFu], nm.x), a[2 * l], isum);
+                        isum = GLIMMER_DP4A(sm61_apply_nm_nonzero(sm.g[(qp >> 8) & 0xFFu], nm.y), a[2 * l + 1], isum);
+#else
                         const uint32_t sg = kq_ksigns_iq2xs((a1 >> (7 * l)) & 127u);
                         isum = GLIMMER_DP4A(iq_pack4_signed(sm.g[qp & 0xFFu], sg & 0xFu), a[2 * l], isum);
                         isum = GLIMMER_DP4A(iq_pack4_signed(sm.g[(qp >> 8) & 0xFFu], sg >> 4), a[2 * l + 1], isum);
+#endif
                     }
                     const float db = d[r] * (0.5f + static_cast<float>(a1 >> 28)) * 0.5f;
                     acc[r][0] = fmaf(q81_i32_to_f32(isum), db * da, acc[r][0]);
@@ -2372,8 +2501,14 @@ __device__ __forceinline__ void q81_dot_iq3s(const uint8_t* const (&wr)[R], int 
                         const uint32_t i0 = (qp & 0xFFu) | (((qhr >> (2 * l)) & 1u) << 8);
                         const uint32_t i1 = ((qp >> 8) & 0xFFu) | (((qhr >> (2 * l + 1)) & 1u) << 8);
                         const uint32_t sb8 = (sr >> (8 * l)) & 0xFFu;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+                        const uint2 nm = sm.sign8[sb8];
+                        isum = GLIMMER_DP4A(sm61_apply_nm_nonzero(sm.g[i0], nm.x), a[2 * l], isum);
+                        isum = GLIMMER_DP4A(sm61_apply_nm_nonzero(sm.g[i1], nm.y), a[2 * l + 1], isum);
+#else
                         isum = GLIMMER_DP4A(iq_pack4_signed(sm.g[i0], sb8 & 0xFu), a[2 * l], isum);
                         isum = GLIMMER_DP4A(iq_pack4_signed(sm.g[i1], sb8 >> 4), a[2 * l + 1], isum);
+#endif
                     }
                     acc[r][0] = fmaf(q81_i32_to_f32(isum), db[r] * da, acc[r][0]);
                 }
@@ -2997,8 +3132,13 @@ __device__ __forceinline__ void q81_dot_dispatch(const uint8_t* const (&wr)[R], 
     else if constexpr (QT == NcQuantType::Q3_K)      { (void)s_iq; q81_dot_q3k<NC, R>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, acc); }
     else if constexpr (QT == NcQuantType::Q2_K)      { (void)s_iq; q81_dot_q2k<NC, R>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, acc); }
     else if constexpr (QT == NcQuantType::IQ2_XXS)   { q81_dot_iq2xxs<NC, R>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, s_iq, acc); }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+    else if constexpr (QT == NcQuantType::IQ2_XS)    { q81_dot_iq2xs<NC, R, true>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, &s_iq, acc); }
+    else if constexpr (QT == NcQuantType::IQ2_S)     { q81_dot_iq2s<NC, R, true>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, &s_iq, acc); }
+#else
     else if constexpr (QT == NcQuantType::IQ2_XS)    { q81_dot_iq2xs<NC, R, false>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, &s_iq, acc); }
     else if constexpr (QT == NcQuantType::IQ2_S)     { q81_dot_iq2s<NC, R, false>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, &s_iq, acc); }
+#endif
     else if constexpr (QT == NcQuantType::IQ3_XXS)   { q81_dot_iq3xxs<NC, R>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, s_iq, acc); }
     else if constexpr (QT == NcQuantType::IQ3_S)     { q81_dot_iq3s<NC, R>(wr, K >> 8, xq, nb32, nc, lane, k_start, k_step, s_iq, acc); }
     else if constexpr (QT == NcQuantType::IQ4_NL)    { (void)s_iq; q81_dot_iq4nl<NC, R>(wr, K >> 5, xq, nb32, nc, lane, k_start, k_step, acc); }
