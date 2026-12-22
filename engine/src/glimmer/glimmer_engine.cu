@@ -1620,6 +1620,9 @@ struct GlimmerEngine::Impl {
             const char* es = std::getenv("GLIMMER_SUFFIX");
             use_suffix = (es == nullptr || std::atoi(es) != 0);
         }
+        // Pascal has no INT8 tensor cores: a 16-wide verify costs about ten decode steps there, so under
+        // `--suffix auto` a suffix run opens 4 wide. `--suffix 1` keeps the plain widths.
+        suffix.set_probe_first(SuffixDrafter::wants_probe_first(opts.suffix_mode, preq.sm_major));
 
         // FP8 / MXFP8 / NVFP4 tiled TC prefill policy (SM89/90/120/121).
         const bool sm_has_fp8 = (preq.sm_major > 8) || (preq.sm_major == 8 && preq.sm_minor >= 9);
@@ -7176,7 +7179,9 @@ std::vector<int32_t> GlimmerEngine::generate(
             } else if (sp.has_draft()) {
                 W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_width, 16));
             }
+            W = impl_->suffix.gate_width(W);
             if (W < 2) {
+                impl_->suffix.note_round(1, 0);
                 impl_->suffix.tick_dflash_round();
                 if (!emit_one_width1(/*capture_taps=*/false)) break;
                 continue;
@@ -7217,6 +7222,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
 
             stats.suffix_accepted += accepted;
+            impl_->suffix.note_round(W, accepted);
             const int commit_n = accepted + 1;
             pos += commit_n;
 
