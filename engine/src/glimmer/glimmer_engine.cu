@@ -2730,8 +2730,9 @@ struct GlimmerEngine::Impl {
         }
         // Per-architecture separation:
         // - GB10 (273 GB/s LPDDR5X UMA) is strictly DRAM-bandwidth-bound so compact 2.1-2.5 bpw IQ* beats 4.5 bpw R4 by +38%.
-        // - Volta (sm_70) lacks INT8 Tensor Cores so compact IQ* beats 4.5 bpw R4 DP4A/FP16-dequant.
-        if (arch == GlimmerArchClass::Gb10 || arch == GlimmerArchClass::Volta) return;
+        // - Volta (sm_70) and Pascal (sm_61) lack INT8 Tensor Cores so compact IQ* beats 4.5 bpw R4 DP4A/FP16-dequant
+        //   (on sm_61, skipping R4 also keeps T=1 fused paths and T>1 wide verify bit-exact on identical raw weights).
+        if (arch == GlimmerArchClass::Gb10 || arch == GlimmerArchClass::Volta || arch == GlimmerArchClass::Pascal) return;
         if (disable_tc16 && ws[0].sm_major >= 8) return;
         const double t0 = now_sec();
 
@@ -4002,10 +4003,12 @@ struct GlimmerEngine::Impl {
                                       fatc::supports_kv_fmt(static_cast<int>(lfmt)))
                                          ? 85
                                          : kv_splits_t1;
+        const bool sm61_exact_attn = (w.sm_major == 6 && w.sm_minor == 1);
+        const int eff_t1_splits = sm61_exact_attn ? kv_splits_t16 : bw_big_t1_splits;
         const int splits = (T == 1)
-                               ? ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t1, 8) : bw_big_t1_splits)
+                               ? ((sw_win > 0 && sw_win <= 2048) ? std::min(eff_t1_splits, 8) : eff_t1_splits)
                                : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
-        const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
+        const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>(sm61_exact_attn ? T : ((T + 1) / 2)), static_cast<unsigned>(splits));
 
         // 2a-ada. Cleanroom Non-TMA Ada sm_89 L2-Grouped FlashAttention-2 Prefill (128 SMs, 72 MB L2).
         if (T > 16 && gqa16_std &&
@@ -4080,13 +4083,17 @@ struct GlimmerEngine::Impl {
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
                     if (use_fast_exp2) {
-                        kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_q8_split_s1<1, true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_q8_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     } else {
-                        kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_q8_split_s1<1, false><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_q8_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k8[l], w.cache_v8[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -4109,13 +4116,17 @@ struct GlimmerEngine::Impl {
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
                     if (use_fast_exp2) {
-                        kernels::k_gqa_attention_kvq_split_s1<true, 2, true><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_kvq_split_s1<true, 1, true><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_kvq_split_s1<true, 2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     } else {
-                        kernels::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_kvq_split_s1<true, 1, false><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_kvq_split_s1<true, 2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -4137,13 +4148,17 @@ struct GlimmerEngine::Impl {
                         w.q, ck, cv, w.attn_out, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
                     if (use_fast_exp2) {
-                        kernels::k_gqa_attention_kvq_split_s1<false, 2, true><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_kvq_split_s1<false, 1, true><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_kvq_split_s1<false, 2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     } else {
-                        kernels::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_kvq_split_s1<false, 1, false><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_kvq_split_s1<false, 2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -4163,13 +4178,17 @@ struct GlimmerEngine::Impl {
                         cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, w.sm_major, w.stream);
                 } else if (do_split) {
                     if (use_fast_exp2) {
-                        kernels::k_gqa_attention_q4_1_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_q4_1_split_s1<1, true><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_q4_1_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     } else {
-                        kernels::k_gqa_attention_q4_1_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_q4_1_split_s1<1, false><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_q4_1_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -4189,13 +4208,17 @@ struct GlimmerEngine::Impl {
                         cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, w.sm_major, w.stream);
                 } else if (do_split) {
                     if (use_fast_exp2) {
-                        kernels::k_gqa_attention_nvfp4_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_nvfp4_split_s1<1, true><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_nvfp4_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     } else {
-                        kernels::k_gqa_attention_nvfp4_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_nvfp4_split_s1<1, false><<<g1, 256, 0, w.stream>>>(
                             w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_nvfp4_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -4237,13 +4260,17 @@ struct GlimmerEngine::Impl {
                     }
                 } else if (do_split) {
                     if (use_fast_exp2) {
-                        kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_fp16_split_s1<1, true><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_fp16_split_s1<2, true><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     } else {
-                        kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                        if (sm61_exact_attn) { kernels::k_gqa_attention_fp16_split_s1<1, false><<<g1, 256, 0, w.stream>>>(
                             w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); } else { kernels::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256, 0, w.stream>>>(
+                            w.q, w.cache_k[l], w.cache_v[l], w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits); }
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -4450,7 +4477,7 @@ struct GlimmerEngine::Impl {
                     op_stats[0].ms += ms; op_stats[0].calls += 4; op_stats[0].bytes += btot;
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += 4; qtype_stats[12].bytes += btot;
                 }
-            } else if (kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
+            } else if (kv_stacked && T >= 1 && T <= ((w.sm_major == 6 && w.sm_minor == 1) ? 1 : 3) && !prof_ops_active &&
                        !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                        !is_float_qtype(lw.wq.qtype) && !is_float_qtype(lw.wkv.qtype) && !is_float_qtype(lw.wgate.qtype) &&
                        lw.wq.nvfp4_scale == 1.0f && lw.wkv.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {

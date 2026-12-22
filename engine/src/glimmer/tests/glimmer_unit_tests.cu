@@ -4200,6 +4200,58 @@ static void test_sm61_wide_verify_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_sm61_wide_verify_parity (10 qtypes K=1280/6656 nc=4/8 T=2..16 + all 6 R4 modes NR4=523)\n");
 }
 
+static void test_sm61_attention_rt1_parity(const cudaDeviceProp& prop) {
+    if (!(prop.major == 6 && prop.minor == 1)) {
+        std::printf("[SKIP] test_sm61_attention_rt1_parity (sm_61 only, got sm_%d%d)\n", prop.major, prop.minor);
+        return;
+    }
+    SplitMix64 rng(0x5A610C01ULL);
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128, maxT = 16, pos0 = 94, kv_cap = 256;
+    constexpr float scale = 1.0f / 11.3137085f;
+    std::vector<float> h_q(static_cast<size_t>(maxT) * n_head * head_dim);
+    std::vector<__half> h_k(static_cast<size_t>(kv_cap) * n_kv * head_dim), h_v(h_k.size());
+    for (float& v : h_q) v = rng.uniform(-0.5f, 0.5f);
+    for (size_t i = 0; i < h_k.size(); ++i) {
+        h_k[i] = __float2half(rng.uniform(-0.5f, 0.5f));
+        h_v[i] = __float2half(rng.uniform(-0.5f, 0.5f));
+    }
+    DeviceBuf<float> d_q(h_q.size()), d_o1(n_head * head_dim), d_ow(static_cast<size_t>(maxT) * n_head * head_dim);
+    DeviceBuf<__half> d_k(h_k.size()), d_v(h_v.size());
+    DeviceBuf<float> d_po(static_cast<size_t>(maxT) * n_head * 32 * head_dim), d_pm(static_cast<size_t>(maxT) * n_head * 32), d_pl(static_cast<size_t>(maxT) * n_head * 32);
+    DeviceBuf<int> d_pos(1);
+    d_q.upload(h_q); d_k.upload(h_k); d_v.upload(h_v);
+
+    for (auto [sw_win, splits] : std::vector<std::pair<int, int>>{{0, 32}, {64, 8}}) {
+        std::vector<float> ref(static_cast<size_t>(maxT) * n_head * head_dim);
+        for (int t = 0; t < maxT; ++t) {
+            int pt = pos0 + t; d_pos.upload(std::vector<int>{pt});
+            const dim3 g1(n_kv, 1, static_cast<unsigned>(splits));
+            kernels::k_gqa_attention_fp16_split_s1<1, false><<<g1, 256>>>(
+                d_q.ptr + static_cast<size_t>(t) * n_head * head_dim, d_k.ptr, d_v.ptr,
+                d_po.ptr, d_pm.ptr, d_pl.ptr, d_pos.ptr, 1, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, splits);
+            kernels::launch_gqa_split_reduce(d_po.ptr, d_pm.ptr, d_pl.ptr, d_o1.ptr, 1, n_head, head_dim, splits, splits, nullptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto col = d_o1.download();
+            std::copy(col.begin(), col.end(), ref.begin() + static_cast<size_t>(t) * n_head * head_dim);
+        }
+        d_pos.upload(std::vector<int>{pos0});
+        for (int T : {2, 4, 5, 8, 16}) {
+            d_ow.poison_nan();
+            const dim3 gw(n_kv, static_cast<unsigned>(T), static_cast<unsigned>(splits));
+            kernels::k_gqa_attention_fp16_split_s1<1, false><<<gw, 256>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, T, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale, splits);
+            kernels::launch_gqa_split_reduce(d_po.ptr, d_pm.ptr, d_pl.ptr, d_ow.ptr, T, n_head, head_dim, splits, splits, nullptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_ow.download();
+            for (size_t i = 0; i < static_cast<size_t>(T) * n_head * head_dim; ++i)
+                CHECK_TRUE(std::memcmp(&got[i], &ref[i], sizeof(float)) == 0,
+                           "sm61 attn_rt1 bitwise mismatch sw=" + std::to_string(sw_win) + " T=" + std::to_string(T));
+        }
+    }
+    std::printf("[PASS] test_sm61_attention_rt1_parity (FP16 split_s1<1> global+SWA at T=2,4,5,8,16: bitwise vs T=1)\n");
+}
+
 static void test_vision_cuda_parity() {
     SplitMix64 rng(0xB16F00DULL);
     // 1. bf16_gemm_tiled parity + x_staged reuse.
@@ -4299,6 +4351,7 @@ int main() {
         test_dp4a_t16_and_pp_parity(prop);
         test_sm61_iq2_t1_parity(prop);
         test_sm61_wide_verify_parity(prop);
+        test_sm61_attention_rt1_parity(prop);
         test_kv_flash_fp32_prefill_causal_isolation(prop);
         test_swa_causal_leak_and_wraparound(tmp);
         test_prefix_eviction_and_loader(tmp);
