@@ -4083,6 +4083,81 @@ static void test_sm61_iq2_t1_parity(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_sm61_iq2_t1_parity (IQ2_S/IQ2_XS/IQ2_XXS/IQ3_XXS/IQ3_S T=1 vs CPU ref, N>1024 multi-SB)\n");
 }
 
+static void test_sm61_wide_verify_parity(const cudaDeviceProp& prop) {
+    if (!(prop.major == 6 && prop.minor == 1)) {
+        std::printf("[SKIP] test_sm61_wide_verify_parity (sm_61 only, got sm_%d%d)\n", prop.major, prop.minor);
+        return;
+    }
+    SplitMix64 rng(0x5A610B01ULL);
+    const int kWideQuants[] = {22, 17, 16, 18, 21, 19, 29, 42, 10, 11}; // all 10 sm61_smem_wide_supported types
+    const int kWidths[] = {2, 4, 5, 8, 16};
+    constexpr int K = 1024, maxT = 16;
+    std::vector<float> h_x(static_cast<size_t>(maxT) * K);
+    for (float& v : h_x) v = rng.uniform(-1.0f, 1.0f);
+    DeviceBuf<float> d_x(h_x.size()); d_x.upload(h_x);
+    DeviceBuf<kern::Q81BlockRaw> d_q8(static_cast<size_t>(maxT) * (K / 32));
+    glimmer_quantize_q8_1(d_x.ptr, d_q8.ptr, K, maxT, nullptr);
+    GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+    auto check_cols = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                          int T, int N, bool bitwise, const std::string& tag) {
+        for (int t = 0; t < T; ++t)
+            for (int n = 0; n < N; ++n) {
+                const float g = got[static_cast<size_t>(t) * N + n], r = ref[static_cast<size_t>(t) * N + n];
+                CHECK_TRUE(std::isfinite(g), tag + " non-finite");
+                CHECK_TRUE(bitwise ? (std::memcmp(&g, &r, sizeof(float)) == 0)
+                                   : (std::fabs(g - r) <= 1e-4f + 1e-5f * std::fabs(r)),
+                           tag + " mismatch T=" + std::to_string(T) + " t=" + std::to_string(t) + " n=" + std::to_string(n));
+            }
+    };
+
+    // N=1031 (>1024, non-multiple-of-16 tail): bitwise equal to T=1; N=640 (ksplit T=1): <=1e-4+1e-5|r|.
+    for (int N : {1031, 640}) {
+        DeviceBuf<float> d_y1(static_cast<size_t>(N)), d_yw(static_cast<size_t>(maxT) * N);
+        for (int qt : kWideQuants) {
+            const auto w_raw = make_valid_quant_bytes(qt, K, N, rng);
+            DeviceBuf<uint8_t> d_w(w_raw.size()); d_w.upload(w_raw);
+            std::vector<float> y_ref(static_cast<size_t>(maxT) * N);
+            for (int t = 0; t < maxT; ++t) {
+                CHECK_TRUE(glimmer_gemv_q8_1(qt, d_w.ptr, d_q8.ptr + static_cast<size_t>(t) * (K / 32), d_y1.ptr, K, N, 1, nullptr), "T=1 ref");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto col = d_y1.download(); std::copy(col.begin(), col.end(), y_ref.begin() + static_cast<size_t>(t) * N);
+            }
+            for (int T : kWidths) {
+                d_yw.poison_nan();
+                CHECK_TRUE(glimmer_gemv_q8_1_sm61_wide(qt, d_w.ptr, d_q8.ptr, d_yw.ptr, K, N, T, 8, nullptr), "sm61_wide");
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                check_cols(d_yw.download(), y_ref, T, N, N > 1024, "sm61_wide " + std::string(qtype_name(qt)));
+            }
+        }
+    }
+
+    // R4 DP4A wide-8 SMEM path: bitwise equal to R4 T=1 across all 6 R4 modes at T=2,4,5,8,16.
+    constexpr int NR4 = 528;
+    DeviceBuf<float> d_r1(NR4), d_rw(static_cast<size_t>(maxT) * NR4);
+    for (int qt : {16, 17, 18, 21, 22, 29}) {
+        const int mode = r4::repack_mode_for_qtype(qt);
+        if (mode < 0) continue;
+        const auto w_raw = make_valid_quant_bytes(qt, K, NR4, rng);
+        DeviceBuf<uint8_t> d_w(w_raw.size()), d_r4(r4::repack_r4_bytes(K, NR4)); d_w.upload(w_raw);
+        CHECK_TRUE(r4::launch_repack_iq_to_r4(qt, d_w.ptr, d_r4.ptr, K, NR4, nullptr), "r4 repack failed");
+        std::vector<float> y_ref(static_cast<size_t>(maxT) * NR4);
+        for (int t = 0; t < maxT; ++t) {
+            CHECK_TRUE(r4::launch_r4_dp4a(mode, d_r4.ptr, d_q8.ptr + static_cast<size_t>(t) * (K / 32), d_r1.ptr, K, NR4, 1, nullptr, 4), "r4 T=1 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto col = d_r1.download();
+            std::copy(col.begin(), col.end(), y_ref.begin() + static_cast<size_t>(t) * NR4);
+        }
+        for (int T : kWidths) {
+            d_rw.poison_nan();
+            CHECK_TRUE(r4::launch_r4_dp4a(mode, d_r4.ptr, d_q8.ptr, d_rw.ptr, K, NR4, T, nullptr, 8), "r4 wide8 failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            check_cols(d_rw.download(), y_ref, T, NR4, true, "r4_wide8 " + std::string(qtype_name(qt)));
+        }
+    }
+    std::printf("[PASS] test_sm61_wide_verify_parity (10 qtypes + R4 at T=2,4,5,8,16: bitwise @N=1031, <=1e-4 @N=640)\n");
+}
+
 static void test_vision_cuda_parity() {
     SplitMix64 rng(0xB16F00DULL);
     // 1. bf16_gemm_tiled parity + x_staged reuse.
@@ -4181,6 +4256,7 @@ int main() {
         test_vision_cuda_parity();
         test_dp4a_t16_and_pp_parity(prop);
         test_sm61_iq2_t1_parity(prop);
+        test_sm61_wide_verify_parity(prop);
         test_kv_flash_fp32_prefill_causal_isolation(prop);
         test_swa_causal_leak_and_wraparound(tmp);
         test_prefix_eviction_and_loader(tmp);

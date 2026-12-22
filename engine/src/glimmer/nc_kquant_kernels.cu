@@ -3714,6 +3714,29 @@ void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
     }
 }
 
+#include "glimmer_sm61_wide.cuh"
+
+template <NcQuantType QT>
+bool launch_glimmer_gemv_q8_1_sm61_wide_t(const uint8_t* W, const Q81Block* X, float* Y,
+                                          int T, int N, int K, int max_nc, cudaStream_t stream) {
+    if constexpr (!sm61_smem_wide_supported<QT>()) return false;
+    else {
+        if (N <= 512 || (K & 255) != 0) return false;
+        const int nb32 = K >> 5;
+        const unsigned grid = static_cast<unsigned>((N + 15) / 16);
+        for (int t0 = 0, tc = 0; t0 < T; t0 += tc) {
+            const int rem = T - t0;
+            const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
+            float* yt = Y + static_cast<size_t>(t0) * N;
+            if (max_nc >= 8 && rem >= 5) { tc = (rem < 8) ? rem : 8; k_glimmer_gemv_q8_1_smem_sm61<QT, 8, 2, 8><<<grid, 256, 0, stream>>>(W, xt, yt, tc, N, K); }
+            else if (rem >= 3)           { tc = (rem < 4) ? rem : 4; k_glimmer_gemv_q8_1_smem_sm61<QT, 4, 2, 8><<<grid, 256, 0, stream>>>(W, xt, yt, tc, N, K); }
+            else if (rem == 2)           { tc = 2; k_glimmer_gemv_q8_1_smem_sm61<QT, 2, 2, 8><<<grid, 256, 0, stream>>>(W, xt, yt, 2, N, K); }
+            else                         { tc = 1; launch_glimmer_gemv_q8_1_t<QT, false>(W, xt, yt, 1, N, K, stream); }
+        }
+        return true;
+    }
+}
+
 template <NcQuantType QT>
 void launch_glimmer_ffn_homo_t(const uint8_t* Wg, const uint8_t* Wu, const Q81Block* X, float* Y,
                                int T, int N, int K, cudaStream_t stream) {
@@ -6000,6 +6023,18 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
     const auto* x = static_cast<const strata::glimmer::tc16::Q81Block*>(X_q8_1);
     GLIMMER_Q81_DISPATCH(qt, strata::nemochonk::detail::launch_glimmer_gemv_q8_1_t<kQT, false>(w, x, Y_f32, T, N, K, stream));
     return cudaGetLastError() == cudaSuccess;
+}
+
+bool glimmer_gemv_q8_1_sm61_wide(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
+                                 int K, int N, int T, int max_nc, cudaStream_t stream) {
+    if (!W || !X_q8_1 || !Y_f32 || K <= 0 || N <= 0 || T < 2 || (K & 31) != 0) return false;
+    NcQuantType qt = NcQuantType::UNKNOWN;
+    if (!nc_qtype_from_gguf(static_cast<uint32_t>(qtype), qt)) return false;
+    const auto* w = static_cast<const uint8_t*>(W);
+    const auto* x = static_cast<const strata::glimmer::tc16::Q81Block*>(X_q8_1);
+    bool handled = false;
+    GLIMMER_Q81_DISPATCH(qt, handled = strata::nemochonk::detail::launch_glimmer_gemv_q8_1_sm61_wide_t<kQT>(w, x, Y_f32, T, N, K, max_nc, stream));
+    return handled && (cudaGetLastError() == cudaSuccess);
 }
 
 bool glimmer_gemv_ffn_swiglu_q8_1(int qtype_gate, const void* W_gate,
