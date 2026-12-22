@@ -3007,6 +3007,11 @@ static void test_suffix_peek_commit() {
     sd.commit(4, miss, -1);
     CHECK_TRUE(!csd.peek(16).has_draft(), "Non-matching 4-gram must return no draft");
 
+    CHECK_TRUE(SuffixDrafter::probe_first_width(16, false) == 4 && SuffixDrafter::probe_first_width(64, false) == 4,
+               "probe_first_width must cap an unproven wide round at 4");
+    CHECK_TRUE(SuffixDrafter::probe_first_width(16, true) == 16 && SuffixDrafter::probe_first_width(4, false) == 4 &&
+                   SuffixDrafter::probe_first_width(2, false) == 2 && SuffixDrafter::probe_first_width(0, false) == 0,
+               "probe_first_width must keep a proven or narrow width");
     std::printf("[PASS] test_suffix_peek_commit\n");
 }
 

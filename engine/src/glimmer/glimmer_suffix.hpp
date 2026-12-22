@@ -159,6 +159,12 @@ public:
         return 0;
     }
 
+    // Standalone suffix width on a card with no INT8 tensor cores, where a W-wide verify costs close to
+    // W single steps: offer 3 tokens first and go wide only right after a round that accepted every token.
+    static int probe_first_width(int w, bool prev_round_full) noexcept {
+        return (w > 4 && !prev_round_full) ? 4 : w;
+    }
+
     // Strictly read-only suffix lookup using hist_.back() as anchor.
     // Selects adaptive width W in {1, 2, 4, 8, 16, 32, 64} <= max_width without mutating any state.
     SuffixProposal peek(int max_width = kMaxWidth) const {
